@@ -406,7 +406,7 @@ SOURCE_BASES = {
     ),
     "object_lock_not_confirmed": (
         SOURCE_STORE_S3,
-        "NOT CONFIRMED IMMUTABLE: the bucket's Object Lock configuration is not compliant",
+        "NOT CONFIRMED IMMUTABLE: the bucket's Object Lock or a packed version's retention is not compliant",
     ),
     "not_write_once": (
         SOURCE_STORE_LOCAL_CHAIN,
@@ -417,6 +417,17 @@ SOURCE_OBJECT_LOCK_FIELDS = ("verdict", "mode", "default_retention_days", "floor
 # What a version-aware read of an S3 chain key can find besides the key's
 # first version, which is the record.
 S3_VERSION_FINDING_CODES = ("s3_extra_version", "s3_delete_marker", "s3_key_without_version")
+# Why a packed S3 version's retention, read when the pack was built, does not
+# hold its record: no retention, a mode other than compliance, or a date short
+# of the floor counted from the version's write. An S3 pack is labelled
+# immutable only when its bucket's lock is compliant and no version is counted
+# under one of these.
+S3_VERSION_RETENTION_CODES = ("s3_retention_missing", "s3_retention_not_compliance_mode", "s3_retention_below_floor")
+S3_VERSION_RETENTION_MEANINGS = {
+    "s3_retention_missing": "with no retention",
+    "s3_retention_not_compliance_mode": "retained in a mode other than compliance",
+    "s3_retention_below_floor": "retained to a date short of the floor",
+}
 # The admin action a gateway seals at every boot with the evidence mode it
 # resolved (`mode`, `source`). A manifest's `evidence_modes` lists them.
 ACTION_EVIDENCE_MODE_RESOLVED = "evidence_mode_resolved"
@@ -10282,7 +10293,7 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                 cannot_evaluate_out.append((seq, problem))
         if isinstance(event.get('retention_retirement'), dict):
             receipt_records[seq] = {'payload': event['retention_retirement'], 'hash': recomputed, 'ok': False,
-                                    'mode': None}
+                                    'mode': None, 'sealed_at': event.get('timestamp_utc') or ''}
         # The record signature, over the hash just recomputed. A record
         # whose hash or link failed already has its FAIL line.
         sig_ok = True
@@ -10362,10 +10373,23 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             all_passed = False
         unchecked = set()
         sound = []
+        # No look-ahead. A gap is retired only under a receipt this walk
+        # verified: a bounded pack that ends before the receipt covering a
+        # gap inside it fails, and nothing past its last record is read. The
+        # gateway's own walk refuses the same case ("outside the walked
+        # range"), so both read it the stricter way.
+        pack_last = max(e['sequence'] for e in events_in_manifest
+                        if isinstance(e, dict) and isinstance(e.get('sequence'), int))
+        relied_on = {s['sequence']: (lo, hi) for lo, hi, spans in retired_spans for s in spans}
         for e in ledger:
             seq, rec = e['sequence'], receipt_records.get(e['sequence'])
             problem = None
-            if rec is None:
+            if rec is None and seq > pack_last and seq in relied_on:
+                lo, hi = relied_on[seq]
+                problem = (f"it covers the gap seq={lo}..{hi} this walk met, but it is after the pack's last record "
+                           f"seq={pack_last}; a gap is retired only under a receipt the same walk verifies, and this "
+                           f"verifier never reads past a pack's last record. Build the pack through seq={seq}")
+            elif rec is None:
                 problem = ("the pack does not carry the retention.retirement record its ledger names; every pack "
                            "carries every retirement record of its chain")
             elif rec['hash'] != e['recomputed_event_hash']:
@@ -10400,7 +10424,8 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
         revisions_in, failures, unknown = judge_retention_policies(
             retention_policies, policy_keys, manifest.get('project_id'), report)
         for seq, payload in ([] if revisions_in is None or ledger is None else sound):
-            state, problems = check_receipt_against_policy(seq, payload, revisions_in)
+            state, problems = check_receipt_against_policy(seq, payload, revisions_in,
+                                                           sealed_at=receipt_records[seq]['sealed_at'])
             failures += problems
             policy_states[seq] = 'failed' if problems else state
         for line in failures:
@@ -10431,7 +10456,9 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             if retired_out is not None:
                 retired_out.update(records=total, receipts=receipts_used, revisions=revisions,
                                    spans=[(lo, hi) for lo, hi, _ in retired_spans],
-                                   unchecked=sorted(unchecked), by_receipt=by_receipt, policy=states)
+                                   unchecked=sorted(unchecked), by_receipt=by_receipt, policy=states,
+                                   last_event_hashes={e['last_sequence']: e['last_event_hash']
+                                                      for _, _, spans in retired_spans for e in spans})
     if signatures_out is not None:
         signatures_out['state'] = sig_walk.state()
         signatures_out['walk'] = sig_walk
@@ -13093,10 +13120,10 @@ class SourceContradiction(Exception):
     """A manifest source section that disagrees with the manifest itself."""
 
 
-def _source_object_lock(lock, basis):
-    """Check an S3 source's `object_lock` against its basis. Raises
-    ValueError for a shape this verifier cannot read and SourceContradiction
-    for an observation that disagrees with itself or with the basis."""
+def _source_object_lock(lock):
+    """Check an S3 source's `object_lock`. Raises ValueError for a shape this
+    verifier cannot read and SourceContradiction for an observation that
+    disagrees with itself."""
     if (not isinstance(lock, dict) or not {"verdict", "floor_days"} <= set(lock)
             or not set(lock) <= set(SOURCE_OBJECT_LOCK_FIELDS)):
         raise ValueError("manifest source object_lock must carry verdict and floor_days, and only mode, "
@@ -13110,8 +13137,6 @@ def _source_object_lock(lock, basis):
         raise ValueError("manifest source object_lock floor_days must be a positive integer")
     if not isinstance(refusals, list) or not all(isinstance(r, str) and r for r in refusals):
         raise ValueError("manifest source object_lock refusals must be a list of non-empty strings")
-    if (verdict == "compliant") != (basis == "object_lock_compliant"):
-        raise SourceContradiction(f"the Object Lock verdict {verdict} contradicts the immutability basis {basis}")
     if verdict == "refused":
         if not refusals:
             raise SourceContradiction("the Object Lock verdict is refused but names no reason")
@@ -13143,11 +13168,37 @@ def _source_version_findings(findings):
         raise SourceContradiction(f"the version findings count {count} disagrees with their codes {codes}")
 
 
+def _source_version_retention(retention, records):
+    """Check an S3 source's `version_retention` against the number of records
+    the pack holds; raises as _source_object_lock."""
+    if (not isinstance(retention, dict) or "versions_checked" not in retention
+            or not set(retention) <= {"versions_checked", "not_confirmed"}):
+        raise ValueError("manifest source version_retention must carry versions_checked, and only not_confirmed "
+                         "besides")
+    checked, counts = retention["versions_checked"], retention.get("not_confirmed", {})
+    if not _is_count(checked):
+        raise ValueError("manifest source version_retention versions_checked must be a non-negative integer")
+    if not isinstance(counts, dict) or not all(_is_count(n) and n > 0 for n in counts.values()):
+        raise ValueError("manifest source version_retention not_confirmed must map each code to a positive count")
+    unknown = [c for c in counts if c not in S3_VERSION_RETENTION_CODES]
+    if unknown:
+        raise ValueError(f"manifest source version retention code(s) {', '.join(map(repr, unknown))} not read by "
+                         f"this verifier ({', '.join(S3_VERSION_RETENTION_CODES)}). Re-run with an updated "
+                         f"verifier.")
+    if sum(counts.values()) > checked:
+        raise SourceContradiction(f"the version retention counts {sum(counts.values())} versions not retained of "
+                                  f"{checked} read")
+    if _is_count(records) and records > 0 and checked == 0:
+        raise SourceContradiction(f"the pack holds {records} records but no packed version's retention was read")
+
+
 def manifest_source(manifest):
-    """(store, basis, object_lock, version_findings) of the manifest's
-    `source`, or None when the manifest predates it. Raises ValueError for a
-    section this verifier cannot read and SourceContradiction for one that
-    disagrees with the rest of the manifest."""
+    """(store, basis, object_lock, version_findings, version_retention) of
+    the manifest's `source`, or None when the manifest predates it. Raises
+    ValueError for a section this verifier cannot read and
+    SourceContradiction for one that disagrees with the rest of the
+    manifest. An S3 basis is object_lock_compliant exactly when the bucket's
+    lock is compliant and no packed version is counted as not retained."""
     if "source" not in manifest:
         return None
     src = manifest["source"]
@@ -13157,9 +13208,10 @@ def manifest_source(manifest):
     if store not in SOURCE_STORES:
         raise ValueError(f"manifest source store {store!r} is not one this verifier reads "
                          f"({', '.join(SOURCE_STORES)}). Re-run with an updated verifier.")
-    if not isinstance(imm, dict) or "basis" not in imm or not set(imm) <= {"basis", "object_lock", "version_findings"}:
-        raise ValueError("manifest source immutability must carry basis, and only object_lock and "
-                         "version_findings besides")
+    if (not isinstance(imm, dict) or "basis" not in imm
+            or not set(imm) <= {"basis", "object_lock", "version_findings", "version_retention"}):
+        raise ValueError("manifest source immutability must carry basis, and only object_lock, version_findings "
+                         "and version_retention besides")
     basis = imm["basis"]
     if basis not in SOURCE_BASES:
         raise ValueError(f"manifest source immutability basis {basis!r} is not one this verifier reads "
@@ -13167,14 +13219,22 @@ def manifest_source(manifest):
     if SOURCE_BASES[basis][0] != store:
         raise SourceContradiction(f"the source store {store} cannot have the immutability basis {basis}, "
                                   f"which is {SOURCE_BASES[basis][0]}'s")
-    lock, findings = imm.get("object_lock"), imm.get("version_findings")
+    lock, findings, retention = imm.get("object_lock"), imm.get("version_findings"), imm.get("version_retention")
     if store == SOURCE_STORE_S3:
-        if lock is None or findings is None:
-            raise SourceContradiction("an s3_worm source states no Object Lock observation or no version findings")
-        _source_object_lock(lock, basis)
+        if lock is None or findings is None or retention is None:
+            raise SourceContradiction("an s3_worm source states no Object Lock observation, no version findings or "
+                                      "no version retention")
+        _source_object_lock(lock)
         _source_version_findings(findings)
-    elif lock is not None or findings is not None:
-        raise SourceContradiction(f"a {store} source carries an S3 Object Lock observation or version findings")
+        _source_version_retention(retention, manifest.get("records_checked"))
+        not_retained = sum(retention.get("not_confirmed", {}).values())
+        if (lock["verdict"] == "compliant" and not not_retained) != (basis == "object_lock_compliant"):
+            raise SourceContradiction(f"the Object Lock verdict {lock['verdict']}, with {not_retained} of "
+                                      f"{retention['versions_checked']} packed versions not retained, contradicts "
+                                      f"the immutability basis {basis}")
+    elif lock is not None or findings is not None or retention is not None:
+        raise SourceContradiction(f"a {store} source carries an S3 Object Lock observation, version findings or "
+                                  f"version retention")
     local_class = is_local_chain_class(manifest)
     if store == SOURCE_STORE_LOCAL_CHAIN and not local_class:
         raise SourceContradiction(f"the records come from a gateway's local chain but the pack does not carry "
@@ -13183,7 +13243,7 @@ def manifest_source(manifest):
     if local_class and store != SOURCE_STORE_LOCAL_CHAIN:
         raise SourceContradiction(f"the pack carries the {manifest['evidence_class']} evidence class but names "
                                   f"{store} as its source")
-    return store, basis, lock, findings
+    return store, basis, lock, findings, retention
 
 
 def check_source(manifest):
@@ -13202,7 +13262,7 @@ def check_source(manifest):
         return CANNOT_EVALUATE
     if source is None:
         return PASSED
-    store, basis, lock, findings = source
+    store, basis, lock, findings, retention = source
     print(f"SOURCE: {store}; {SOURCE_BASES[basis][1]}.")
     if lock is not None and lock["verdict"] == "compliant":
         print(f"  Object Lock as the generator read it: mode {lock['mode']}, default retention "
@@ -13212,6 +13272,18 @@ def check_source(manifest):
               "shows these records could not have been changed:")
         for reason in lock["refusals"]:
             print(f"    - {reason}")
+    if retention is not None:
+        counts, checked = retention.get("not_confirmed", {}), retention["versions_checked"]
+        if not counts:
+            print(f"  Retention as the generator read it on each packed version: all {checked} record and anchor "
+                  f"versions retained in COMPLIANCE mode to at least the floor, counted from each version's write.")
+        else:
+            print(f"  {sum(counts.values())} of the {checked} record and anchor versions the generator read are not "
+                  f"retained in COMPLIANCE mode to the floor, so nothing shows these records could not have been "
+                  f"changed:")
+            for code in S3_VERSION_RETENTION_CODES:
+                if code in counts:
+                    print(f"    - {counts[code]} {S3_VERSION_RETENTION_MEANINGS[code]} ({code})")
     if findings is not None and findings["count"]:
         print(f"  WARN: {findings['count']} version finding(s) on the chain's keys when the pack was built "
               f"({', '.join(findings.get('codes', []))}); each key's first version is the record read.")
@@ -13375,15 +13447,16 @@ def required_coverage_status(manifest, require_through):
 # timestamp-backed heads, and the verifier says so.
 #
 # Retired heads. A head at a sequence the walk read as retired (inside a span a
-# sealed retirement covers, its records no longer in the pack) is neither
-# coverage nor a contradiction: it is reported as retired, with the policy
-# revision its receipt names, and never counted. A file whose only heads are
-# retired establishes no coverage (exit 4).
+# sealed retirement covers, its records no longer in the pack) is not coverage:
+# it is reported as retired, with the policy revision its receipt names, and
+# never counted. A file whose only heads are retired establishes no coverage
+# (exit 4). The receipt sealed the hash of its span's last record, so a counted
+# head at that sequence with another hash is a contradiction (exit 1).
 #
 # --receipt FILE writes what the run concluded as a content-free JSON
 # receipt (`meilynx.verification_receipt.v1`, RFC 8785 bytes).
 
-VERIFIER_VERSION = "0.19.0"
+VERIFIER_VERSION = "0.22.0"
 WITNESS_MANIFEST_FORMAT = "meilynx.witness_manifest.v1"
 WITNESS_MANIFEST_NAME = "witness-manifest.json"
 WITNESS_SIGNATURE_DOMAIN = WITNESS_MANIFEST_FORMAT.encode("ascii") + b"\x00"
@@ -13722,9 +13795,10 @@ def judge_witness(witness_path, manifest, records, pins, roots_for, keys, report
     """Judge the pack against a witness file. Returns a WitnessOutcome whose
     status is PASSED, FAILED, CANNOT_EVALUATE or COVERAGE_NOT_ESTABLISHED.
     `records` is seq -> record as the chain walk read it; `retired` is what
-    the walk read as retired. A head inside a retired span is neither a
-    contradiction nor coverage: it is reported as retired, never counted, and
-    never the head the pack is witnessed through."""
+    the walk read as retired. A head inside a retired span is not coverage:
+    it is reported as retired, never counted, and never the head the pack is
+    witnessed through. At the span's last sequence it is compared with the
+    hash the receipt sealed, and a counted head that differs fails."""
     out = WitnessOutcome()
     try:
         wf = WitnessFile(witness_path)
@@ -13802,8 +13876,24 @@ def judge_witness(witness_path, manifest, records, pins, roots_for, keys, report
             continue
         span = next((s for s in retired_spans if s[0] <= seq <= s[1]), None)
         if span is not None:
+            # The receipt sealed the hash of its span's last record, so a head
+            # there is compared with it: a counted head that differs is a
+            # contradiction, never a retired head.
+            sealed = span[4] if seq == span[1] else None
+            if sealed is not None and sealed != h["event_hash"] and verdict == "counted":
+                witness = "a timestamp authority saw" if basis == WITNESS_BASIS_TIMESTAMP else "the gateway reported"
+                failures.append(f"FAIL witness seq={seq} ({basis}, {detail}): {witness} head "
+                                f"{h['event_hash'][:16]}... at seq={seq}, the last record of the span retired "
+                                f"{span[2]} (seq={span[0]}..{span[1]}), but the retirement receipt at seq={span[3]} "
+                                f"sealed {sealed[:16]}... for it; the pack contradicts a witnessed head")
+                continue
             out.retired += 1
-            report(f"NOTICE witness seq={seq} ({basis}): retired {span[2]} (seq={span[0]}..{span[1]}); not counted")
+            compared = ""
+            if sealed is not None:
+                compared = ("; it names another event_hash than the retirement receipt sealed" if sealed != h["event_hash"]
+                            else "; it matches the event_hash the retirement receipt sealed")
+            report(f"NOTICE witness seq={seq} ({basis}): retired {span[2]} (seq={span[0]}..{span[1]}); not counted"
+                   + compared)
             continue
         record = records.get(seq) if lo <= seq <= hi else None
         if verdict == "not_counted":
@@ -14221,6 +14311,10 @@ RETENTION_POLICY_FIELDS = ('format_version', 'project_id', 'revision', 'previous
 RETENTION_SCHEDULE_FIELDS = ('revision', 'effective_from', 'retention_days')
 RETENTION_HOLD_FIELDS = ('hold_id', 'reason_code', 'chain_id', 'sequences', 'occurred')
 RETENTION_POLICY_COPY_FIELDS = ('policy', 'signature', 'copy')
+# The clock skew a gateway allows between the signer and itself on a copy's
+# issue time; a receipt sealed earlier than a revision's issued_at less this
+# names a revision that did not exist yet.
+RETENTION_POLICY_CLOCK_SKEW_SECONDS = 300
 BUNDLE_SIGNATURE_FIELDS = ('format_version', 'signature', 'key_id', 'public_key_jwk')
 _RP_REASON_CODE = re.compile(r'\A[a-z][a-z0-9_]{0,63}\Z')
 
@@ -14507,13 +14601,20 @@ def retention_hold_overlap(hold, chain, first, last, oldest, newest):
     return 'by ' + ', '.join(how)
 
 
-def check_receipt_against_policy(seq, payload, revisions):
+def check_receipt_against_policy(seq, payload, revisions, sealed_at=None):
     """One retirement receipt (its retention_retirement payload, already
     checked by the walk) against the supplied revisions. Returns (state,
     failures): state is 'checked' when the revision it names was supplied,
     'not_supplied' otherwise. A receipt that applied less retention than any
     revision up to its own states fails either way: the schedule of a later
-    revision is the history of the earlier ones."""
+    revision is the history of the earlier ones. `sealed_at`, the receipt
+    record's timestamp_utc, is held to the named revision's issued_at: a
+    receipt sealed more than RETENTION_POLICY_CLOCK_SKEW_SECONDS before the
+    revision was issued names an authority that did not exist yet. So is the
+    receipt's run_started_at: a sweep reads its authority when it starts, so
+    a run that started more than RETENTION_POLICY_CLOCK_SKEW_SECONDS before
+    the revision was issued could not have acted under it, even when the
+    receipt was sealed after."""
     failures = []
     where = f'FAIL retirement seq={seq}'
     rev, applied = payload['policy_revision'], payload['retention_applied_days']
@@ -14534,10 +14635,26 @@ def check_receipt_against_policy(seq, payload, revisions):
                         f"revision {rev} is {entry['sha256'][:16]}...")
     if payload['retention_rule'] != body['retention_rule']:
         failures.append(f"{where}: the receipt's retention_rule is not policy revision {rev}'s")
+    if sealed_at is not None:
+        sealed = _utc_instant(normalize_timestamp(sealed_at)) if isinstance(sealed_at, str) else None
+        issued = _utc_instant(body['issued_at'])
+        if sealed is None:
+            failures.append(f"{where}: the receipt's sealing time cannot be read, so it cannot be held to policy "
+                            f"revision {rev}'s issued_at")
+        elif sealed < issued - datetime.timedelta(seconds=RETENTION_POLICY_CLOCK_SKEW_SECONDS):
+            failures.append(f"{where}: the receipt was sealed at {sealed_at}, before policy revision {rev} was "
+                            f"issued ({body['issued_at']}, less {RETENTION_POLICY_CLOCK_SKEW_SECONDS} seconds of "
+                            f"clock skew); a receipt cannot be made under a revision that did not exist yet")
     oldest, newest = _utc_instant(payload['oldest_occurred_at']), _utc_instant(payload['newest_occurred_at'])
     started = _utc_instant(payload['run_started_at'])
     if None in (oldest, newest, started):
         return 'checked', failures + [f"{where}: the receipt's times cannot be read, so the policy cannot be applied"]
+    issued = _utc_instant(body['issued_at'])
+    if issued is not None and started < issued - datetime.timedelta(seconds=RETENTION_POLICY_CLOCK_SKEW_SECONDS):
+        failures.append(f"{where}: the run that sealed the receipt started at {payload['run_started_at']}, before "
+                        f"policy revision {rev} was issued ({body['issued_at']}, less "
+                        f"{RETENTION_POLICY_CLOCK_SKEW_SECONDS} seconds of clock skew); a sweep acts only under a "
+                        f"revision that was in force when it started")
     if newest + datetime.timedelta(days=body['retention_days']) > started:
         failures.append(f"{where}: the span's newest record ({payload['newest_occurred_at']}) is not older than policy "
                         f"revision {rev}'s retention of {body['retention_days']} days when the receipt was sealed "
@@ -14606,14 +14723,17 @@ def retired_policy_phrase(states):
 
 
 def retired_head_spans(retired):
-    """[(first, last, label)] of the spans a walk read as retired, each
-    labelled with the policy revision its receipt names and how far the
-    policy was checked, for the witnessed heads that fall inside one."""
+    """[(first, last, label, receipt, last_event_hash)] of the spans a walk
+    read as retired, each labelled with the policy revision its receipt names
+    and how far the policy was checked, for the witnessed heads that fall
+    inside one. `last_event_hash` is the hash the receipt sealed for the
+    span's last record (None when the walk did not report it)."""
     out = []
-    for first, last, _, rev, state in (retired or {}).get('by_receipt', ()):
+    last_hashes = (retired or {}).get('last_event_hashes') or {}
+    for first, last, receipt, rev, state in (retired or {}).get('by_receipt', ()):
         note = {'checked': '', 'not_supplied': f' (policy revision {rev} not supplied)',
                 'failed': ' (the policy check failed)'}.get(state, ' (policy not checked)')
-        out.append((first, last, f'under policy revision {rev}{note}'))
+        out.append((first, last, f'under policy revision {rev}{note}', receipt, last_hashes.get(last)))
     return out
 
 
@@ -19465,8 +19585,9 @@ def retirement_self_test():
     around an earlier receipt, and records still present after sealing; and
     each way a gap or a receipt must not pass: uncovered, another store,
     unsigned, a ledger that differs, a tampered receipt, a signature no key
-    checks, an unknown rule, a receipt inside its own retention, and a
-    manifest an older verifier cannot read."""
+    checks, an unknown rule, a receipt inside its own retention, a manifest
+    an older verifier cannot read, and a bounded pack that ends before the
+    receipt covering its gap."""
     import contextlib
     import io
     import subprocess
@@ -19743,6 +19864,25 @@ def retirement_self_test():
 
     check('44m', 'retention-retirement-v1' in VERIFIER_CAPABILITIES,
           'VERIFIER_CAPABILITIES advertises retention-retirement-v1')
+
+    # 44n — no look-ahead: a bounded pack (seq 10..12) whose gap 0..9 is
+    # covered by a receipt sealed after its last record (seq 14) fails,
+    # whether its ledger names that receipt or leaves it out; the same chain
+    # packed through the receipt verifies as retired.
+    late = build(15, {14: (0, 9, 'local_chain', {})})
+    kept, bounded = pack(late, [10, 11, 12])
+    bounded['claim'] = {'scope': CLAIM_INTERVAL, 'from_sequence': 10, 'to_sequence': 12}
+    passed, lines, _, _ = walk(kept, bounded)
+    passed2, lines2, _, _ = walk(kept, dict(bounded, retirements=[]))
+    kept3, through = pack(late, range(10, 15))
+    passed3, lines3, cannot3, retired3 = walk(kept3, through)
+    check('44n', not passed and has(lines, "FAIL retirement seq=14: it covers the gap seq=0..9 this walk met, but it "
+                                           "is after the pack's last record seq=12; a gap is retired only under a "
+                                           "receipt the same walk verifies")
+          and not passed2 and has(lines2, 'FAIL seq=0..9: 10 record(s) missing and no sealed retirement covers them')
+          and passed3 and not cannot3 and retired3.get('spans') == [(0, 9)],
+          'a bounded pack that ends before the receipt covering its gap fails and nothing past its last record is '
+          'read, and the pack built through the receipt verifies as retired', f'{lines} {lines2} {lines3}')
     return ok
 
 
@@ -20612,9 +20752,10 @@ def witness_self_test():
 
 def pack_source_self_test():
     """The manifest `source` section and the S3 reader: each store's
-    section reads and names its store; an unknown store, basis or shape is
-    cannot evaluate; a section that contradicts itself or the manifest fails;
-    an unconfirmed Object Lock is a label, not a failure; the S3 reader reads
+    section reads and names its store; an unknown store, basis, retention
+    code or shape is cannot evaluate; a section that contradicts itself or
+    the manifest fails; an unconfirmed Object Lock, or a packed version not
+    retained under a compliant one, is a label, not a failure; the S3 reader reads
     each key's first version (the earliest, and among equal times the one
     listed last) across pages and reports later versions and delete markers;
     a chain read through it verifies, and a GCS or S3 online read of a pack
@@ -20643,13 +20784,18 @@ def pack_source_self_test():
     refused = {'verdict': 'refused', 'floor_days': 2555,
                'refusals': ['the default retention mode is GOVERNANCE, not COMPLIANCE']}
     none_found = {'count': 0}
+    all_retained = {'versions_checked': 3}
+    two_unretained = {'versions_checked': 3, 'not_confirmed': {'s3_retention_missing': 1,
+                                                                's3_retention_below_floor': 1}}
 
-    def s3(basis, lock, findings=none_found):
-        return {'store': 's3_worm', 'immutability': {'basis': basis, 'object_lock': lock,
-                                                     'version_findings': findings}}
+    def s3(basis, lock, findings=none_found, retention=all_retained):
+        imm = {'basis': basis, 'object_lock': lock, 'version_findings': findings}
+        if retention is not None:
+            imm['version_retention'] = retention
+        return {'store': 's3_worm', 'immutability': imm}
 
     def manifest(source, local=False):
-        m = {'prefix': 'audit/self-test/'}
+        m = {'prefix': 'audit/self-test/', 'records_checked': 3}
         if source is not None:
             m['source'] = source
         if local:
@@ -20661,7 +20807,9 @@ def pack_source_self_test():
     good = [(manifest(gcs), 'gcs_worm'), (manifest(local, local=True), 'local_chain'),
             (manifest(s3('object_lock_compliant', compliant)), 's3_worm'),
             (manifest(s3('object_lock_not_confirmed', refused,
-                         {'count': 2, 'codes': ['s3_delete_marker', 's3_extra_version']})), 's3_worm')]
+                         {'count': 2, 'codes': ['s3_delete_marker', 's3_extra_version']})), 's3_worm'),
+            (manifest(s3('object_lock_not_confirmed', compliant, none_found, two_unretained)), 's3_worm'),
+            (manifest(s3('object_lock_not_confirmed', refused, none_found, two_unretained)), 's3_worm')]
     check('45a', all(manifest_source(m)[0] == store and pack_store(m) == store for m, store in good)
           and manifest_source(manifest(None)) is None and pack_store(manifest(None)) == 'gcs_worm'
           and pack_store(manifest(None, local=True)) == 'local_chain'
@@ -20680,6 +20828,14 @@ def pack_source_self_test():
         s3('object_lock_compliant', {'verdict': 'compliant', 'floor_days': 1}),
         s3('object_lock_compliant', compliant, {'count': 1, 'codes': ['s3_rewritten']}),
         s3('object_lock_compliant', compliant, {'count': -1}),
+        s3('object_lock_not_confirmed', compliant, none_found, {'versions_checked': 3,
+                                                                'not_confirmed': {'s3_retention_forever': 1}}),
+        s3('object_lock_compliant', compliant, none_found, {'versions_checked': -1}),
+        s3('object_lock_compliant', compliant, none_found, {'not_confirmed': {}}),
+        s3('object_lock_compliant', compliant, none_found, {'versions_checked': 3, 'not_confirmed': {
+            's3_retention_missing': 0}}),
+        s3('object_lock_compliant', compliant, none_found, {'versions_checked': 3, 'keys': ['audit/x']}),
+        s3('object_lock_compliant', compliant, none_found, [3]),
         'gcs_worm',
     ]
     results = [quietly(check_source, manifest(src))[0] for src in unreadable]
@@ -20703,6 +20859,18 @@ def pack_source_self_test():
         (manifest({'store': 's3_worm', 'immutability': {'basis': 'object_lock_compliant'}}), 'no Object Lock'),
         (manifest({'store': 'gcs_worm', 'immutability': {'basis': 'not_read_by_generator',
                                                          'object_lock': compliant}}), 'carries an S3'),
+        (manifest(s3('object_lock_compliant', compliant, none_found, None)), 'no version retention'),
+        (manifest(s3('object_lock_compliant', compliant, none_found, two_unretained)),
+         '2 of 3 packed versions not retained, contradicts the immutability basis'),
+        (manifest(s3('object_lock_not_confirmed', compliant, none_found, {'versions_checked': 3,
+                                                                         'not_confirmed': {}})),
+         'contradicts the immutability basis'),
+        (manifest(s3('object_lock_not_confirmed', compliant, none_found, {'versions_checked': 1, 'not_confirmed': {
+            's3_retention_missing': 2}})), 'counts 2 versions not retained of 1'),
+        (manifest(s3('object_lock_compliant', compliant, none_found, {'versions_checked': 0})),
+         'no packed version'),
+        (manifest({'store': 'gcs_worm', 'immutability': {'basis': 'not_read_by_generator',
+                                                         'version_retention': all_retained}}), 'carries an S3'),
     ]
     failed = []
     for m, words in contradictions:
@@ -20712,7 +20880,9 @@ def pack_source_self_test():
     check('45c', not failed,
           "a section that contradicts itself or the manifest fails: a basis of another store, a local chain without "
           "its evidence class or that class on another store, an Object Lock verdict at odds with its basis, its "
-          "refusals or its own mode and retention, and findings whose count and codes disagree", failed)
+          "refusals or its own mode and retention, findings whose count and codes disagree, an S3 source without "
+          "the retention of its versions, a compliant basis over a version not retained, more versions not "
+          "retained than read, and records with no version read", failed)
 
     status, out = quietly(check_source, manifest(s3('object_lock_not_confirmed', refused,
                                                      {'count': 1, 'codes': ['s3_extra_version']})))
@@ -20724,6 +20894,20 @@ def pack_source_self_test():
           and source_suffix(manifest(gcs)) == '',
           "an Object Lock the generator could not confirm is a label on every verdict, with its reasons and the "
           "version findings, never a failure; a GCS pack's verdict reads as it always has", out)
+
+    unretained = manifest(s3('object_lock_not_confirmed', compliant, none_found, two_unretained))
+    status, out = quietly(check_source, unretained)
+    retained_status, retained_out = quietly(check_source, manifest(s3('object_lock_compliant', compliant)))
+    check('45i', status == PASSED and 'NOT CONFIRMED IMMUTABLE' in out and 'mode COMPLIANCE' in out
+          and '2 of the 3 record and anchor versions' in out
+          and '- 1 with no retention (s3_retention_missing)' in out
+          and '- 1 retained to a date short of the floor (s3_retention_below_floor)' in out
+          and source_suffix(unretained) == ' [source: s3_worm, object_lock_not_confirmed]'
+          and retained_status == PASSED and 'all 3 record and anchor versions retained' in retained_out
+          and 'NOT CONFIRMED' not in retained_out,
+          "a compliant bucket with a packed version not retained is labelled NOT CONFIRMED IMMUTABLE on every "
+          "verdict, with the versions counted by reason, never a failure; every version retained under a "
+          "compliant lock is the immutable label", (out, retained_out))
 
     # A three-record chain under an S3 root, as the gateway writes it.
     genesis = genesis_hash()
@@ -21028,7 +21212,9 @@ def retention_policy_self_test():
     span by chain, by sequence and by time, a schedule that decreases,
     revisions that do not link, a receipt that applied less than an earlier
     revision, an unknown rule; a revision not supplied; witnessed heads in a
-    retired span; and the command line's exit codes."""
+    retired span; the command line's exit codes; a receipt sealed before its
+    revision was issued; and a witnessed head that contradicts the hash a
+    receipt sealed."""
     import contextlib
     import io
     import subprocess
@@ -21379,12 +21565,85 @@ def retention_policy_self_test():
           and code_forged == EXIT_FAIL and code_nokey == EXIT_CANNOT_EVALUATE
           and '--retention-policy needs --retention-policy-key' in out_nokey
           and code_rule == EXIT_CANNOT_EVALUATE and code_witness == EXIT_COVERAGE_NOT_ESTABLISHED
-          and 'retention-policy-v1' in VERIFIER_CAPABILITIES and VERIFIER_VERSION == '0.19.0',
+          and 'retention-policy-v1' in VERIFIER_CAPABILITIES and VERIFIER_VERSION == '0.22.0',
           'the command line exits 0 with the policy checked or a revision not supplied and never says complete, 1 '
           'for a forged policy, 2 for a policy with no key or an unknown rule, and 4 for a witness file whose only '
           'head is retired; VERIFIER_CAPABILITIES advertises retention-policy-v1',
           f'{code_ok} {code_missing} {code_forged} {code_nokey} {code_rule} {code_witness} {out_ok[-800:]} '
           f'{out_witness[-800:]}')
+
+    # 47r — the run start: a receipt whose run started (2026-06-01T00:00:00Z)
+    # more than 300 seconds before its revision was issued fails, on the walk
+    # and on the command line, even though it was sealed (00:00:10) within the
+    # skew; one whose run started exactly at the edge of the skew is checked.
+    late = revision2(issued_at='2026-06-01T00:05:01Z')
+    passed, lines, _, _ = walk([vector[0], ('late.json', signed(late))], policy_sha256=body_sha(late))
+    edge = revision2(issued_at='2026-06-01T00:05:00Z')
+    passed2, lines2, cannot2, retired2 = walk([vector[0], ('edge.json', signed(edge))], policy_sha256=body_sha(edge))
+    code_late, _ = cli([vector[0], ('late.json', signed(late))], [_p256_self_test_jwk(d), served],
+                       receipt={'policy_sha256': body_sha(late)})
+    check('47r', not passed and has(lines, 'FAIL retirement seq=10: the run that sealed the receipt started at '
+                                           '2026-06-01T00:00:00Z, before policy revision 2 was issued '
+                                           '(2026-06-01T00:05:01Z, less 300 seconds of clock skew)')
+          and not has(lines, 'the receipt was sealed at')
+          and passed2 and not cannot2 and retired2.get('policy') == {2: 'checked'} and not has(lines2, 'FAIL')
+          and code_late == EXIT_FAIL,
+          "a receipt whose run started before its revision's issued_at less the clock skew fails even when it was "
+          "sealed within the skew, and one whose run started at the edge of the skew is checked",
+          f'{lines} {lines2} {code_late}')
+
+    # 47p — a receipt sealed (2026-06-01T00:00:10Z) before its revision was
+    # issued, less 300 seconds of clock skew, fails, on the walk and on the
+    # command line; one sealed exactly at the edge of the skew is checked (its
+    # run starts at the same edge, which 47r holds on its own).
+    early = revision2(issued_at='2026-06-01T00:05:11Z')
+    passed, lines, _, _ = walk([vector[0], ('early.json', signed(early))], policy_sha256=body_sha(early))
+    edge = revision2(issued_at='2026-06-01T00:05:10Z')
+    passed2, lines2, cannot2, retired2 = walk([vector[0], ('edge.json', signed(edge))], policy_sha256=body_sha(edge),
+                                              run_started_at='2026-06-01T00:00:10Z')
+    code_early, _ = cli([vector[0], ('early.json', signed(early))], [_p256_self_test_jwk(d), served],
+                        receipt={'policy_sha256': body_sha(early)})
+    check('47p', not passed and has(lines, 'FAIL retirement seq=10: the receipt was sealed at 2026-06-01T00:00:10Z, '
+                                           'before policy revision 2 was issued (2026-06-01T00:05:11Z, less 300 '
+                                           'seconds of clock skew)')
+          and passed2 and not cannot2 and retired2.get('policy') == {2: 'checked'} and not has(lines2, 'FAIL')
+          and code_early == EXIT_FAIL,
+          "a receipt sealed before its revision's issued_at less the clock skew fails, and one sealed at the edge of "
+          "the skew is checked", f'{lines} {lines2} {code_early}')
+
+    # 47q — a witnessed head at the retired span's last sequence (seq 9) is
+    # compared with the hash the receipt sealed: a counted head that differs
+    # is a contradiction (exit 1); one that matches, or one not counted,
+    # reads as retired.
+    _, _, _, retired = walk(vector)
+    sealed9 = kept[0]['retention_retirement']['last_event_hash']
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in ('contra', 'agree', 'unsigned'):
+            (Path(tmp) / name).mkdir()
+        contra_out, agree_out, unsigned_out = io.StringIO(), io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(contra_out):
+            contra = judge_witness(witness_dir(Path(tmp) / 'contra', [(9, hidden), (12, hashes[12])]),
+                                   manifest, records, [wpin], lambda _: None, None, retired=retired)
+        with contextlib.redirect_stdout(agree_out):
+            agree = judge_witness(witness_dir(Path(tmp) / 'agree', [(9, sealed9), (12, hashes[12])]),
+                                  manifest, records, [wpin], lambda _: None, None, retired=retired)
+        with contextlib.redirect_stdout(unsigned_out):
+            unsigned_head = judge_witness(witness_dir(Path(tmp) / 'unsigned', [(9, hidden)]),
+                                          manifest, records, [], lambda _: None, None, retired=retired)
+    code_contra, out_contra = cli(vector, [served], witness=[(9, hidden), (12, hashes[12])])
+    check('47q', contra.status == FAILED and contra.retired == 0
+          and 'at seq=9, the last record of the span retired under policy revision 2 (seq=0..9), but the retirement '
+              'receipt at seq=10 sealed ' + sealed9[:16] + '...' in contra_out.getvalue()
+          and 'the pack contradicts a witnessed head' in contra_out.getvalue()
+          and agree.status == PASSED and agree.retired == 1
+          and 'it matches the event_hash the retirement receipt sealed' in agree_out.getvalue()
+          and unsigned_head.status != FAILED and unsigned_head.retired == 1
+          and 'it names another event_hash than the retirement receipt sealed' in unsigned_out.getvalue()
+          and code_contra == EXIT_FAIL,
+          "a counted witnessed head at a retired span's last sequence that differs from the receipt's sealed hash "
+          "is a contradiction, and one that matches or is not counted reads as retired",
+          f'{contra.status} {agree.status} {unsigned_head.status} {code_contra} {contra_out.getvalue()} '
+          f'{agree_out.getvalue()} {unsigned_out.getvalue()} {out_contra[-800:]}')
     return ok
 
 

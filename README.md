@@ -687,7 +687,8 @@ the same exit-code precedence.
   each receipt against its revision: the digest it names, the retention when
   it was sealed, and the revision's holds. A copy that is unsigned, forged
   or for another project, and a receipt the policy does not allow, fail
-  (exit `1`). A receipt whose revision you did not supply still reads as
+  (exit `1`), including a receipt sealed, or a run started, before the
+  revision it names was issued (allowing 300 seconds of clock skew). A receipt whose revision you did not supply still reads as
   retired, with that revision "not supplied". The verdict then says
   `policy checked` instead of "not checked"; it never says the chain is
   complete ([SPEC.md](SPEC.md) §6.13).
@@ -696,7 +697,10 @@ the same exit-code precedence.
   immutability. It is printed before the records and on every verdict line
   of a pack not from a GCS bucket; a section that contradicts the manifest
   fails, and an S3 bucket whose Object Lock was not confirmed is labelled,
-  never failed ([SPEC.md](SPEC.md) §6.12).
+  never failed. An S3 pack also states the retention the generator read on
+  each record and anchor version it packed; it is labelled immutable only
+  when the bucket's lock is compliant and every one of those versions is
+  retained in compliance mode to the floor ([SPEC.md](SPEC.md) §6.12).
 - **Gateway evidence key** (`--attestation-key JWK` or `--gateway-key KEY`).
   Attestations, record signatures, signed chain heads and evidence-key
   manifest signatures (see "Gateway evidence key").
