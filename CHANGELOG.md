@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.22.0 (2026-12-01)
+
+- `verify-pack.py` from meilynx-proxy `main` (`d49427d5`), byte-identical.
+  It carries the changes of 0.20.0 and 0.21.0, which were not released on
+  their own.
+- No new record version, manifest version, capability or flag.
+- **S3 version retention** (SPEC §6.12, 0.20.0). An `s3_worm` pack's source
+  states `version_retention`: how many record and anchor versions the
+  generator read the retention of, and how many of them are not retained in
+  compliance mode to the floor, by code (`s3_retention_missing`,
+  `s3_retention_not_compliance_mode`, `s3_retention_below_floor`).
+  - The verifier prints the counts. The basis `object_lock_compliant` must
+    mean a compliant bucket lock and every packed version retained;
+    anything else fails (exit 1).
+  - An `s3_worm` pack without `version_retention` now fails (exit 1). Rebuild
+    such a pack with a current generator. An unknown code is cannot
+    evaluate (exit 2).
+- **Retirement receipts held to their policy's issue time** (SPEC §6.13).
+  When the revision a receipt names is supplied with `--retention-policy`:
+  - 0.21.0: a receipt sealed more than 300 seconds before that revision's
+    `issued_at` fails (exit 1);
+  - 0.22.0: a receipt whose `run_started_at` is more than 300 seconds before
+    that revision's `issued_at` fails (exit 1), even when it was sealed
+    after. A sweep acts only under the revision in force when it started.
+- **Witnessed heads in a retired span** (SPEC §6.9, 0.21.0). A counted
+  witnessed head at the last sequence of a retired span, whose hash is not
+  the one the covering receipt sealed, is a contradiction (exit 1). Any
+  other head in a retired span still prints a NOTICE and is never counted.
+- **No look-ahead** (SPEC §6.11, 0.21.0). A pack that ends before the
+  receipt covering a gap inside it fails (exit 1): the verifier never reads
+  past a pack's last record. Build the pack through the receipt.
+- `--self-test`: 335 assertions pass, including 44n and 47p to 47r.
+- The witness receipt example bumped to 0.22.0.
+
 ## 0.19.0 (2026-11-27)
 
 - `verify-pack.py` from meilynx-proxy `main` (`9e933c2a`), byte-identical.

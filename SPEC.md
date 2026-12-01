@@ -1775,7 +1775,8 @@ gateway's key (`--gateway-key`) or the pack carries attestations
 | A counted head after the pack's last record, whatever the pack claims | Coverage not established (exit 4) |
 | No counted head for the pack's chain | Coverage not established (exit 4) |
 | A head that does not count, a head before the pack's first record, another chain of the gateway, a recorded contradiction | NOTICE |
-| A head inside a range the walk read as retired (§6.11) | NOTICE, never counted: neither coverage nor a contradiction |
+| A counted head at the last sequence of a range the walk read as retired, whose hash is not the one the covering receipt sealed (0.21.0) | Fail (exit 1): a contradiction |
+| Any other head inside a range the walk read as retired (§6.11) | NOTICE, never counted: neither coverage nor a contradiction |
 | A token whose witness has no trust root, or that cannot be parsed, on a head that does not otherwise count | Cannot evaluate (exit 2) |
 
 A head in a retired range prints `NOTICE witness seq=<seq> (<basis>):
@@ -1886,6 +1887,10 @@ The pack fails (exit 1, `FAIL retirement seq=N: …`) when:
 
 - the pack does not carry the receipt record: every pack carries every
   retirement record of its chain;
+- the receipt covers a gap the walk met but is after the pack's last record:
+  a gap is retired only under a receipt the same walk verifies, and the
+  verifier never reads past a pack's last record, so a pack whose window
+  holds a retired gap runs through the receipt that covers it (0.21.0);
 - the receipt record's hash is not the entry's `recomputed_event_hash`, or
   the entry differs from the receipt in any of the nine restated members;
 - the receipt record did not verify (its hash, link, the checks of §4.3, or
@@ -1942,14 +1947,15 @@ record change:
     "basis": "object_lock_compliant",
     "object_lock": {"verdict": "compliant", "mode": "COMPLIANCE",
                     "default_retention_days": 400, "floor_days": 365, "refusals": []},
-    "version_findings": {"count": 0, "codes": []}
+    "version_findings": {"count": 0, "codes": []},
+    "version_retention": {"versions_checked": 12}
   }
 }
 ```
 
 `source` holds exactly `store` and `immutability`; `immutability` holds
-`basis`, and `object_lock` and `version_findings` besides when the store is
-`s3_worm`. Each basis belongs to exactly one store, and the verifier prints
+`basis`, and `object_lock`, `version_findings` and (from 0.20.0)
+`version_retention` besides when the store is `s3_worm`. Each basis belongs to exactly one store, and the verifier prints
 its sentence:
 
 | `store` | `basis` | Printed |
@@ -1967,13 +1973,23 @@ besides; a compliant observation states `mode` and
 integer) and only `codes` besides: distinct codes from `s3_extra_version`,
 `s3_delete_marker` and `s3_key_without_version`, what a version-aware read
 of the chain's keys found besides each key's first version.
+`version_retention` holds `versions_checked`, the number of record and
+anchor versions whose own retention the generator read (a non-negative
+integer), and only `not_confirmed` besides: a map from a code to the
+positive number of those versions it applies to, `s3_retention_missing`
+(no retention), `s3_retention_not_compliance_mode` (a mode other than
+compliance) or `s3_retention_below_floor` (a date short of the floor counted
+from the version's write). The basis is `object_lock_compliant` exactly when
+the Object Lock verdict is `compliant` and no version is counted under
+`not_confirmed`.
 
 | Finding | Verdict |
 |---|---|
-| An unknown `store` or `basis`, an unknown Object Lock verdict or version-finding code, or a section, `object_lock` or `version_findings` of another shape | Cannot evaluate (exit 2) |
+| An unknown `store` or `basis`, an unknown Object Lock verdict, version-finding code or version-retention code, or a section, `object_lock`, `version_findings` or `version_retention` of another shape | Cannot evaluate (exit 2) |
 | A basis of another store | Fail (exit 1) |
-| An `s3_worm` source without `object_lock` or `version_findings`, or another store's source with either | Fail (exit 1) |
-| An Object Lock verdict `compliant` on a basis other than `object_lock_compliant`, or `refused` on that basis | Fail (exit 1) |
+| An `s3_worm` source without `object_lock`, `version_findings` or `version_retention`, or another store's source with any of them | Fail (exit 1) |
+| Version-retention counts above `versions_checked`, or `versions_checked` of 0 on a pack that holds records | Fail (exit 1) |
+| A basis of `object_lock_compliant` without a `compliant` Object Lock verdict and every packed version retained, or another basis with both | Fail (exit 1) |
 | A `refused` verdict that names no refusal, or a `compliant` one that lists refusals, whose `mode` is not `COMPLIANCE`, or whose `default_retention_days` is below `floor_days` | Fail (exit 1) |
 | A version-findings `count` of 0 with codes, or above 0 with none, or fewer than its codes | Fail (exit 1) |
 | A `local_chain` source on a pack without the `local-chain-not-write-once` or `restored-backup-not-write-once` evidence class, or either class with another store | Fail (exit 1) |
@@ -1981,7 +1997,8 @@ of the chain's keys found besides each key's first version.
 A contradiction prints `FAIL source: …` and the verdict `FAIL: the
 manifest's source section contradicts the manifest`. Otherwise the verifier
 prints `SOURCE: <store>; <sentence>.`, the Object Lock observation (mode,
-default retention and floor when compliant, each refusal when not), and a
+default retention and floor when compliant, each refusal when not), the
+version retention (all versions retained, or how many are not and why), and a
 `WARN` with the version findings when their count is above 0. Every verdict
 line of a pack whose source is not `gcs_worm` carries `[source: <store>,
 <basis>]`. An `object_lock_not_confirmed` bucket is labelled, never failed:
@@ -2126,6 +2143,14 @@ supplied, the receipt must also hold to it:
 - `newest_occurred_at` plus that revision's `retention_days` is not after
   `run_started_at`: the span was older than the retention when the receipt
   was sealed;
+- the receipt record's `timestamp_utc` is not more than 300 seconds before
+  that revision's `issued_at`: a receipt cannot be made under a revision
+  that did not exist yet (0.21.0);
+- `run_started_at` is not more than 300 seconds before that revision's
+  `issued_at`, even when the receipt was sealed after it: a sweep reads its
+  authority when it starts, so it acts only under a revision that was in
+  force then (0.22.0). The 300 seconds allow for clock skew between the
+  control plane and the gateway;
 - every id in `hold_ids` is a hold of that revision;
 - no hold of that revision reaches the span. A hold reaches it when every
   scope the hold names does: its `chain_id` is the receipt's chain, its
@@ -2156,16 +2181,18 @@ What a checked policy shows: that a revision signed with the key the reader
 pinned allowed each receipt as the receipt states it (its retention when the
 receipt was sealed, and no hold of that revision over the span), and that
 the revisions supplied form one history in which retention never decreases.
-What it does not show: that the revision a receipt names was the one in
-force when it was sealed (the verifier does not compare `issued_at` or
-`effective_from` with the receipt's times); that a hold placed in a later
+What it does not show: that the revision a receipt names was still the
+latest when its run started (the verifier checks only that the revision had
+been issued by then, within the clock skew, and does not read
+`effective_from`); that a hold placed in a later
 revision did not cover the span; that the reader holds every revision; or
 that the pinned key is the project's. The reader obtains the key from the
 project, outside the pack.
 
 **Older verifiers.** A verifier before 0.19.0 has no `--retention-policy`
 (a usage error, exit 2), and reads every retired range with the policy not
-checked.
+checked. 0.19.0 and 0.20.0 do not hold a receipt to its revision's
+`issued_at`; 0.21.0 checks the sealing time and 0.22.0 the run start.
 
 ## 7. Signed packs (window B)
 
