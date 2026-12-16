@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.24.0 (2026-12-16)
+
+- `verify-pack.py` from meilynx-proxy `main` (`bc348705`), byte-identical.
+  It carries the change of 0.23.0, which was not released on its own.
+- No new record version, manifest version, capability or flag.
+- **Anchors over retired records** (SPEC §6.1, §6.11). A retirement can
+  delete a span's records and keep their chain-head anchors. The verifier
+  no longer fails each such anchor with `cannot read the anchored record`.
+  Under a receipt the walk verified and a key checked:
+  - the statement and every token are checked as before;
+  - at the span's last sequence the anchored head must be the
+    `last_event_hash` the receipt sealed, or the pack fails (exit 1);
+    inside the span the head is compared with nothing;
+  - the anchor is reported in a NOTICE as retired and never counted toward
+    the anchoring coverage.
+
+  An anchor in a span whose receipt no key checked is cannot evaluate
+  (exit 2). A missing anchored record that no such receipt covers fails as
+  before (exit 1).
+- **Holds named by the chain's own name** (SPEC §6.13, 0.23.0). A hold in a
+  signed retention policy reaches a receipt's span when its `chain_id` is
+  the receipt's chain or the chain the pack's `prefix` names, the name a
+  bucket chain's heads are witnessed under. Before, only the receipt's
+  `chain_id` matched, so such a hold over a retired span did not fail the
+  receipt.
+- `--self-test`: 343 assertions pass, including 44o to 44u and 47s.
+- The witness receipt example bumped to 0.24.0.
+
 ## 0.22.0 (2026-12-01)
 
 - `verify-pack.py` from meilynx-proxy `main` (`d49427d5`), byte-identical.

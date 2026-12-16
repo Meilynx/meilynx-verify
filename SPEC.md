@@ -1295,6 +1295,9 @@ explains an unanchored chain.
 | A listed anchor whose statement or token object is missing, or whose bytes differ from the manifest's SHA-256 | Fail (exit 1), naming the chain, the sequence and the reason |
 | A statement that is not canonical, or does not name this chain at this sequence | Fail (exit 1) |
 | The anchored `event_hash` differs from the record's recomputed hash, or from the hash the record stores | Fail (exit 1): the record changed after it was anchored |
+| A listed or found anchor whose record a retirement receipt retired (§6.11), when the walk verified that receipt and a key checked its signature | The statement and every token are checked as above. At the span's last sequence the anchored `event_hash` must be the `last_event_hash` the receipt sealed, or the pack fails (exit 1); inside the span it is compared with nothing. A pass prints `NOTICE anchor seq=N …: retired …; not counted`, and the anchor never counts toward the anchoring coverage (0.24.0) |
+| The same anchor when no key checked that receipt's signature | Cannot evaluate (exit 2) |
+| An anchor whose record is missing and no such receipt covers, including a receipt that failed the walk or its policy check (§6.13) | Fail (exit 1): the anchored record cannot be read |
 | A token that does not verify, including a path that reaches no trusted root | Fail (exit 1), with the same reason code the proxy's verifier uses |
 | A listed anchor at a sequence outside `[from_sequence, to_sequence]` | Fail (exit 1), whatever the claim (§6.7) |
 | An anchor found in the records directory or bucket that the manifest does not list, at a sequence inside the pack | Verified like a listed one; a pass is reported as a NOTICE, a failure fails the pack |
@@ -1921,6 +1924,17 @@ and prints `CLAIM: chain C from seq=L up to its head at seq=H, every record
 before seq=L retired under the receipts its retirements ledger names`; the
 walk still checks every receipt.
 
+**Anchors over retired records** (0.24.0). A retirement can delete a span's
+records and keep their chain-head anchors (§6.1); a `gcs_worm` retirement does.
+Each such anchor is judged against the receipt that retired its record, and
+only a receipt the walk verified and a key checked covers it. Its statement
+and tokens are checked, its head at the span's last sequence must be the
+`last_event_hash` the receipt sealed (exit 1 otherwise), and it is reported
+as retired and never counted toward the anchoring coverage. Under a receipt
+no key checked it is cannot evaluate (exit 2). A missing anchored record that
+no such receipt covers fails (exit 1). A verifier before 0.24.0 fails every
+anchor over a retired record (`cannot read the anchored record`).
+
 What a retired range does not show: the retired records. They are gone, and
 nothing in the pack shows what they held. On its own it does not show that
 the retention policy allowed their removal: the pack does not hold the
@@ -2153,7 +2167,9 @@ supplied, the receipt must also hold to it:
   control plane and the gateway;
 - every id in `hold_ids` is a hold of that revision;
 - no hold of that revision reaches the span. A hold reaches it when every
-  scope the hold names does: its `chain_id` is the receipt's chain, its
+  scope the hold names does: its `chain_id` is the receipt's chain or the
+  chain the pack's `prefix` names (the name the chain's anchors are stored
+  under and its heads witnessed under, §6.1; 0.23.0), its
   sequence span meets `first_sequence`..`last_sequence`, and its time span
   meets `oldest_occurred_at`..`newest_occurred_at` (an open hold runs on).
   Any overlap counts: a held record ends the prefix a gateway retires.
@@ -2193,6 +2209,9 @@ project, outside the pack.
 (a usage error, exit 2), and reads every retired range with the policy not
 checked. 0.19.0 and 0.20.0 do not hold a receipt to its revision's
 `issued_at`; 0.21.0 checks the sealing time and 0.22.0 the run start.
+Before 0.23.0 a hold reached a span only through the receipt's own
+`chain_id`, so a hold naming the chain by the name its prefix gives it did
+not fail the receipt.
 
 ## 7. Signed packs (window B)
 
