@@ -10424,8 +10424,9 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
         revisions_in, failures, unknown = judge_retention_policies(
             retention_policies, policy_keys, manifest.get('project_id'), report)
         for seq, payload in ([] if revisions_in is None or ledger is None else sound):
-            state, problems = check_receipt_against_policy(seq, payload, revisions_in,
-                                                           sealed_at=receipt_records[seq]['sealed_at'])
+            state, problems = check_receipt_against_policy(
+                seq, payload, revisions_in, sealed_at=receipt_records[seq]['sealed_at'],
+                pack_chain=chain_for_prefix(manifest.get('prefix', 'audit/')))
             failures += problems
             policy_states[seq] = 'failed' if problems else state
         for line in failures:
@@ -10456,7 +10457,8 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             if retired_out is not None:
                 retired_out.update(records=total, receipts=receipts_used, revisions=revisions,
                                    spans=[(lo, hi) for lo, hi, _ in retired_spans],
-                                   unchecked=sorted(unchecked), by_receipt=by_receipt, policy=states,
+                                   unchecked=sorted(unchecked), sound=sorted(s for s, _ in sound),
+                                   by_receipt=by_receipt, policy=states,
                                    last_event_hashes={e['last_sequence']: e['last_event_hash']
                                                       for _, _, spans in retired_spans for e in spans})
     if signatures_out is not None:
@@ -12663,9 +12665,19 @@ class _AnchorCheck:
         self.cannot = True
 
 
-def _verify_one_anchor(seq, chain, source, record_fetch, roots_for, listed_tokens, check, label, stubs=frozenset()):
+def _verify_one_anchor(seq, chain, source, record_fetch, roots_for, listed_tokens, check, label, stubs=frozenset(),
+                       retired_spans=(), verify_token=None):
     """Verify the statement and every token stored for `seq`. Returns
-    (earliest gen_time, verified witness ids) or None after reporting."""
+    (earliest gen_time, verified witness ids, retired) or None after
+    reporting. `retired` is None for an anchor judged against its record,
+    which counts toward coverage; for one whose record a sound retirement
+    receipt retired (`retired_spans`, from retired_anchor_spans) it is the
+    NOTICE text, and the anchor is never counted.
+    At the span's last sequence its head is compared with the event_hash
+    the receipt sealed; inside the span nothing in the pack holds the
+    record's hash, so the head is compared with nothing. The statement and
+    every token are checked either way."""
+    verify_token = verify_token or verify_tsa_token
     raw = source.get(f"{seq:020d}.json")
     if raw is None:
         check.fail(f"FAIL anchor seq={seq}: {label}statement object is missing")
@@ -12682,21 +12694,46 @@ def _verify_one_anchor(seq, chain, source, record_fetch, roots_for, listed_token
     if head is None:
         check.fail(f"FAIL anchor seq={seq}: {label}statement does not name chain {chain} at this sequence")
         return None
+    retired = None
     try:
         event, recomputed = _read_record(record_fetch, seq, stubs)
     except AnchorFailure as exc:
-        check.fail(f"FAIL anchor seq={seq}: {label}cannot read the anchored record ({exc.detail})")
-        return None
-    if seq in stubs:
-        print(f"NOTICE anchor seq={seq}: the anchored record is a hash-only stub; its event_hash is the one the "
-              f"manifest signs and the chain links, not recomputed")
-    if head["event_hash"] != recomputed or event.get("event_hash") != recomputed:
-        check.fail(
-            f"FAIL anchor seq={seq}: {label}anchored head event_hash does not match the record "
-            f"(anchored {head['event_hash'][:16]}…, record {recomputed[:16]}…) — "
-            f"the record changed after it was anchored"
-        )
-        return None
+        # A record a sound retirement receipt retired is gone by design
+        # (a bucket span retires only record objects, so its anchors
+        # stay). Any other missing record fails, as before.
+        span = next((s for s in retired_spans if s[0] <= seq <= s[1]), None)
+        if span is None or span[5] == "failed":
+            check.fail(f"FAIL anchor seq={seq}: {label}cannot read the anchored record ({exc.detail})")
+            return None
+        first, last, span_label, receipt, sealed, standing = span
+        where = f"(seq={first}..{last}, receipt seq={receipt})"
+        if standing == "unchecked":
+            check.cannot_evaluate(
+                f"ERROR: anchor seq={seq}: {label}its record is retired {span_label} {where}, and no key checked "
+                f"that receipt's record_sig; the anchor cannot be judged against it")
+            return None
+        if seq == last:
+            if head["event_hash"] != sealed:
+                check.fail(
+                    f"FAIL anchor seq={seq}: {label}the anchored head {head['event_hash'][:16]}… is the last record "
+                    f"of the span retired {span_label} (seq={first}..{last}), but the retirement receipt at "
+                    f"seq={receipt} sealed {sealed[:16]}… for it; the pack contradicts a timestamped head")
+                return None
+            compared = "it matches the event_hash the retirement receipt sealed"
+        else:
+            compared = "its record is retired, so its head is compared with nothing"
+        retired = f"{label}retired {span_label} {where}; not counted; {compared}"
+    else:
+        if seq in stubs:
+            print(f"NOTICE anchor seq={seq}: the anchored record is a hash-only stub; its event_hash is the one the "
+                  f"manifest signs and the chain links, not recomputed")
+        if head["event_hash"] != recomputed or event.get("event_hash") != recomputed:
+            check.fail(
+                f"FAIL anchor seq={seq}: {label}anchored head event_hash does not match the record "
+                f"(anchored {head['event_hash'][:16]}…, record {recomputed[:16]}…) — "
+                f"the record changed after it was anchored"
+            )
+            return None
     imprint = anchor_imprint(raw)
     if listed_tokens is not None:
         tsa_ids = sorted(listed_tokens["tokens"])
@@ -12723,7 +12760,7 @@ def _verify_one_anchor(seq, chain, source, record_fetch, roots_for, listed_token
                 f"pass --tsa-root {tsa_id}=FILE")
             continue
         try:
-            result = verify_tsa_token(token, imprint, roots)
+            result = verify_token(token, imprint, roots)
         except AnchorFailure as exc:
             if exc.code == "malformed":
                 check.cannot_evaluate(f"ERROR: anchor seq={seq} tsa={tsa_id}: token cannot be parsed ({exc.detail})")
@@ -12739,7 +12776,7 @@ def _verify_one_anchor(seq, chain, source, record_fetch, roots_for, listed_token
         witnesses.append(f"{tsa_id} {_iso(result['gen_time'])} {result['signature_algorithm']}")
     if not gen_times or len(witnesses) != len(tsa_ids):
         return None
-    return min(gen_times), witnesses
+    return min(gen_times), witnesses, retired
 
 
 def _anchor_past_the_pack(seq, chain, source, roots_for, verify_token=None):
@@ -12847,11 +12884,14 @@ def _check_anchoring_shape(listed, seals):
             raise ValueError("seal")
 
 
-def verify_anchors(manifest, record_fetch, source, roots_for, record_times=None):
+def verify_anchors(manifest, record_fetch, source, roots_for, record_times=None, retired=None, verify_token=None):
     """Verify the manifest's chain-head anchors. Returns PASSED, FAILED or
     CANNOT_EVALUATE and prints the coverage report. `record_times` (seq ->
     epoch, from timestamp_recording_fetcher) saves re-fetching records the
-    chain walk already read."""
+    chain walk already read. `retired` is what the walk read as retired
+    (its retired_out): an anchor whose record a sound receipt retired is
+    judged against that receipt and never counted. `verify_token`
+    replaces verify_tsa_token in the self-test only."""
     version = manifest.get("schema_version", "1.0")
     if version == "1.0":
         print("ANCHORS: none (manifest 1.0 predates anchoring)")
@@ -12889,14 +12929,15 @@ def verify_anchors(manifest, record_fetch, source, roots_for, record_times=None)
     try:
         return _verify_listed_and_found(anchoring, entry, listed, seals, (lo, hi), record_fetch, source,
                                         roots_for, check, record_times or {}, frozenset(manifest_stubs(manifest)),
-                                        claim_scope(manifest) == CLAIM_CHAIN_TO_HEAD)
+                                        claim_scope(manifest) == CLAIM_CHAIN_TO_HEAD,
+                                        retired_anchor_spans(retired), verify_token)
     except OSError as exc:
         print(f"ERROR: cannot read the anchor objects ({exc})", file=sys.stderr)
         return CANNOT_EVALUATE
 
 
 def _verify_listed_and_found(anchoring, entry, listed, seals, window, record_fetch, source, roots_for, check,
-                             record_times, stubs=frozenset(), to_head=False):
+                             record_times, stubs=frozenset(), to_head=False, retired_spans=(), verify_token=None):
     chain, reason = entry["chain"], entry["reason"]
     lo, hi = window
     covered = []
@@ -12915,8 +12956,14 @@ def _verify_listed_and_found(anchoring, entry, listed, seals, window, record_fet
             check.fail(f"FAIL anchor seq={seq}: statement key does not match the anchor layout")
             continue
         listed_tokens = {"statement_sha256": a["statement"]["sha256"], "tokens": a["tokens"]}
-        result = _verify_one_anchor(seq, chain, source, record_fetch, roots_for, listed_tokens, check, "", stubs)
-        if result is not None:
+        result = _verify_one_anchor(seq, chain, source, record_fetch, roots_for, listed_tokens, check, "", stubs,
+                                    retired_spans, verify_token)
+        if result is not None and result[2] is not None:
+            # Over a retired record: judged against its receipt, never
+            # counted toward coverage.
+            print(f"NOTICE anchor seq={seq} witnesses={len(result[1])}/{len(a['tokens'])}: {result[2]} "
+                  f"({'; '.join(result[1])})")
+        elif result is not None:
             covered.append(seq)
             covering.append((seq, result[0]))
             witness_count = (len(result[1]), len(a["tokens"]))
@@ -12935,7 +12982,7 @@ def _verify_listed_and_found(anchoring, entry, listed, seals, window, record_fet
                 # The pack claims the whole chain up to its head at hi. A
                 # verified anchor past it is evidence of records beyond the
                 # claim: coverage, never tampering.
-                verdict, detail = _anchor_past_the_pack(seq, chain, source, roots_for)
+                verdict, detail = _anchor_past_the_pack(seq, chain, source, roots_for, verify_token)
                 if verdict == "verified":
                     beyond.append(seq)
                     print(
@@ -12954,8 +13001,11 @@ def _verify_listed_and_found(anchoring, entry, listed, seals, window, record_fet
                 outside += 1
                 continue
             result = _verify_one_anchor(seq, chain, source, record_fetch, roots_for, None, check,
-                                        "discovered, not listed: ", stubs)
-            if result is not None:
+                                        "discovered, not listed: ", stubs, retired_spans, verify_token)
+            if result is not None and result[2] is not None:
+                print(f"NOTICE anchor seq={seq} witnesses={len(result[1])}/{len(result[1])}: {result[2]} "
+                      f"({'; '.join(result[1])})")
+            elif result is not None:
                 print(f"NOTICE anchor seq={seq}: not listed in the manifest; found and verified "
                       f"({'; '.join(result[1])})")
         if outside:
@@ -13453,10 +13503,18 @@ def required_coverage_status(manifest, require_through):
 # (exit 4). The receipt sealed the hash of its span's last record, so a counted
 # head at that sequence with another hash is a contradiction (exit 1).
 #
+# Retired anchors (0.24.0).
+# A bucket retirement keeps its span's RFC 3161 anchors. An anchor over a
+# record a sound receipt retired is checked as before (statement, tokens) and
+# then reported as retired, never counted. At the span's last sequence its head
+# must be the hash the receipt sealed (exit 1 otherwise). Inside the span it is
+# compared with nothing. A receipt no key checked is cannot evaluate (exit 2).
+# A missing record outside every such span fails as before.
+#
 # --receipt FILE writes what the run concluded as a content-free JSON
 # receipt (`meilynx.verification_receipt.v1`, RFC 8785 bytes).
 
-VERIFIER_VERSION = "0.22.0"
+VERIFIER_VERSION = "0.24.0"
 WITNESS_MANIFEST_FORMAT = "meilynx.witness_manifest.v1"
 WITNESS_MANIFEST_NAME = "witness-manifest.json"
 WITNESS_SIGNATURE_DOMAIN = WITNESS_MANIFEST_FORMAT.encode("ascii") + b"\x00"
@@ -14573,19 +14631,23 @@ def check_retention_policy_history(revisions, report=print):
     return failures
 
 
-def retention_hold_overlap(hold, chain, first, last, oldest, newest):
-    """How `hold` reaches a retired span (chain `chain`, seq=first..last, its
-    records written from `oldest` to `newest`), or None. A hold reaches the
-    span when every scope it names does: its chain, its sequence span and its
-    time span. A time span is compared with the span's oldest and newest
-    records, so any intersection counts: the strict reading, under which a
-    gateway ends its prefix before the first record that would bring the span
-    into a hold's time span."""
+def retention_hold_overlap(hold, chains, first, last, oldest, newest):
+    """How `hold` reaches a retired span (on the chain known by the names in
+    `chains`, seq=first..last, its records written from `oldest` to
+    `newest`), or None. A hold reaches the span when every scope it names
+    does: its chain, its sequence span and its time span. A chain answers to
+    its internal id (the receipt's chain_id, `proxy`) and to the name it is
+    witnessed under, a bucket chain's `chain_tnt_..._run_...` (the pack's
+    prefix): the control plane names an incident hold by the chain its
+    contradicting head was witnessed on. A time span is compared
+    with the span's oldest and newest records, so any intersection counts:
+    the strict reading, under which a gateway ends its prefix before the
+    first record that would bring the span into a hold's time span."""
     how = []
     if hold['chain_id'] is not None:
-        if hold['chain_id'] != chain:
+        if hold['chain_id'] not in chains:
             return None
-        how.append(f'chain {chain}')
+        how.append(f"chain {hold['chain_id']}")
     seqs = hold['sequences']
     if seqs is not None:
         if seqs['last'] < first or seqs['first'] > last:
@@ -14601,7 +14663,7 @@ def retention_hold_overlap(hold, chain, first, last, oldest, newest):
     return 'by ' + ', '.join(how)
 
 
-def check_receipt_against_policy(seq, payload, revisions, sealed_at=None):
+def check_receipt_against_policy(seq, payload, revisions, sealed_at=None, pack_chain=None):
     """One retirement receipt (its retention_retirement payload, already
     checked by the walk) against the supplied revisions. Returns (state,
     failures): state is 'checked' when the revision it names was supplied,
@@ -14663,8 +14725,9 @@ def check_receipt_against_policy(seq, payload, revisions, sealed_at=None):
     for hold_id in payload['hold_ids']:
         if hold_id not in held:
             failures.append(f"{where}: the receipt names hold {hold_id}, which policy revision {rev} does not carry")
+    chains = {payload['chain_id']} | ({pack_chain} if pack_chain is not None else set())
     for hold in body['holds']:
-        how = retention_hold_overlap(hold, payload['chain_id'], payload['first_sequence'], payload['last_sequence'],
+        how = retention_hold_overlap(hold, chains, payload['first_sequence'], payload['last_sequence'],
                                      oldest, newest)
         if how:
             failures.append(f"{where}: hold {hold['hold_id']} of policy revision {rev} overlaps the span it retires "
@@ -14734,6 +14797,29 @@ def retired_head_spans(retired):
         note = {'checked': '', 'not_supplied': f' (policy revision {rev} not supplied)',
                 'failed': ' (the policy check failed)'}.get(state, ' (policy not checked)')
         out.append((first, last, f'under policy revision {rev}{note}', receipt, last_hashes.get(last)))
+    return out
+
+
+def retired_anchor_spans(retired):
+    """[(first, last, label, receipt, last_event_hash, standing)] of the spans
+    a walk read as retired, for a chain-head anchor whose record is gone.
+    `standing` is 'sound' for a receipt the walk verified and a key checked,
+    'unchecked' for one whose record_sig no key checked, and 'failed' for one that failed the walk or
+    its policy check. An anchor is judged against a sound receipt only; an
+    unchecked one cannot be evaluated, and a failed one covers nothing."""
+    retired = retired or {}
+    sound = set(retired.get('sound') or ())
+    unchecked = set(retired.get('unchecked') or ())
+    policy = {receipt: state for _, _, receipt, _, state in retired.get('by_receipt', ())}
+    out = []
+    for first, last, label, receipt, last_hash in retired_head_spans(retired):
+        if receipt not in sound or policy.get(receipt) == 'failed' or not last_hash:
+            standing = 'failed'
+        elif receipt in unchecked:
+            standing = 'unchecked'
+        else:
+            standing = 'sound'
+        out.append((first, last, label, receipt, last_hash, standing))
     return out
 
 
@@ -19883,6 +19969,139 @@ def retirement_self_test():
           and passed3 and not cannot3 and retired3.get('spans') == [(0, 9)],
           'a bounded pack that ends before the receipt covering its gap fails and nothing past its last record is '
           'read, and the pack built through the receipt verifies as retired', f'{lines} {lines2} {lines3}')
+
+    # 44o-44u — a chain-head anchor over a retired record. The chain keeps its
+    # signing boundary at 0 and the receipt at 10 retired 1..9, as a bucket retirement leaves it, and the
+    # anchors over the span stay. A stub stands in for the timestamp
+    # authority's signature (its RFC 3161 check is 25a-25n's); the receipts
+    # are the walk's own.
+    from types import SimpleNamespace
+    gap = build(13, {10: (1, 9, 'local_chain', {})})
+    head_of = {r['sequence_number']: r['event_hash'] for r in gap}
+    gen_epoch = _rfc3339_to_epoch('2026-06-01T00:00:20Z')
+    stub_root = SimpleNamespace(supplied=False, fingerprint='', name='self-test')
+
+    def stub_token(token, imprint, trust):
+        return {'gen_time': gen_epoch, 'root': stub_root, 'signature_algorithm': 'self-test'}
+
+    def statement(seq, head):
+        return jcs_dumps({'created_at': '2026-06-01T00:00:20.000Z', 'hash_alg': 'sha-256',
+                          'heads': [{'chain': 'proxy', 'event_hash': head, 'seq': seq}],
+                          'run_id': 'run-self-test', 'v': ANCHOR_STATEMENT_VERSION}).encode('utf-8')
+
+    def token(seq):
+        return f'self-test token {seq}'.encode('utf-8')
+
+    def anchoring(heads, listed, through, hi=12):
+        anchors = [{'seq': s, 'statement': {'key': f'anchors/proxy/{s:020d}.json',
+                                            'sha256': hashlib.sha256(statement(s, heads[s])).hexdigest()},
+                    'tokens': {'sigstore': {'sha256': hashlib.sha256(token(s)).hexdigest(),
+                                            'gen_time': _iso(gen_epoch)}}} for s in listed]
+        state = 'unanchored' if through is None else 'anchored' if through >= hi else 'partially_anchored'
+        tail = None if state == 'anchored' else {'from_seq': 0 if through is None else through + 1, 'to_seq': hi}
+        return {'state': state, 'chains': [{
+            'chain': 'proxy', 'reason': 'anchored' if anchors else 'no_anchors_found',
+            'anchored_through_seq': through, 'unanchored_tail': tail, 'anchors': anchors, 'seals': []}]}
+
+    def judge(records, heads, listed, through, ledger=None, tweak=None, drop=()):
+        """Walk the pack (records 0 and 10..12), then judge its anchors
+        against what the walk read as retired, as the command line does."""
+        kept, manifest = pack(records, [0, 10, 11, 12], ledger)
+        manifest['anchoring'] = anchoring(heads, listed, through)
+        out, cannot, retired = io.StringIO(), [], {}
+        with tempfile.TemporaryDirectory() as tmp:
+            d = write(tmp, kept)
+            adir = Path(tmp) / 'anchors'
+            adir.mkdir()
+            for s, h in heads.items():
+                (adir / f'{s:020d}.json').write_bytes(statement(s, h))
+                (adir / f'{s:020d}.sigstore.tsr').write_bytes(token(s))
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                passed = verify_manifest_with(local_fetcher(d), manifest, chain_keys=[public],
+                                              cannot_evaluate_out=cannot, retired_out=retired)
+                if tweak:
+                    tweak(retired)
+                for s in drop:
+                    (d / record_file_name(s)).unlink()
+                status = verify_anchors(manifest, local_fetcher(d), DirectoryAnchorSource(adir), lambda _: (),
+                                        retired=retired, verify_token=stub_token)
+        return passed, status, out.getvalue().splitlines()
+
+    span = 'retired under policy revision 1 (policy not checked) (seq=1..9, receipt seq=10); not counted'
+
+    # 44o — at the span's last sequence: the head matches the hash the
+    # receipt sealed. A NOTICE, not counted; the anchor at 0 still counts.
+    passed, status, lines = judge(gap, {0: head_of[0], 9: head_of[9]}, [0, 9], 0)
+    check('44o', passed and status == PASSED and has(lines, 'PASS anchor seq=0 witnesses=1/1')
+          and has(lines, f'NOTICE anchor seq=9 witnesses=1/1: {span}; it matches the event_hash the retirement '
+                         f'receipt sealed')
+          and has(lines, 'ANCHORS OK: verified through seq=0') and not has(lines, 'FAIL'),
+          'an anchor at the last record a sound receipt retired is judged against the hash the receipt sealed, '
+          'reads as retired and is never counted', f'{lines}')
+
+    # 44p — inside the span: nothing in the pack holds the record's hash.
+    passed, status, lines = judge(gap, {0: head_of[0], 5: head_of[5]}, [0, 5], 0)
+    check('44p', passed and status == PASSED
+          and has(lines, f'NOTICE anchor seq=5 witnesses=1/1: {span}; its record is retired, so its head is '
+                         f'compared with nothing')
+          and has(lines, 'ANCHORS OK: verified through seq=0'),
+          'an anchor inside a retired span reads as retired, its head compared with nothing, and is not counted',
+          f'{lines}')
+
+    # 44q — at the span's last sequence with another head than the receipt
+    # sealed: a contradiction.
+    passed, status, lines = judge(gap, {0: head_of[0], 9: 'ab' * 32}, [0, 9], 0)
+    check('44q', passed and status == FAILED
+          and has(lines, 'FAIL anchor seq=9: the anchored head abababababababab… is the last record of the span '
+                         'retired under policy revision 1 (policy not checked) (seq=1..9), but the retirement '
+                         'receipt at seq=10 sealed')
+          and has(lines, 'the pack contradicts a timestamped head'),
+          'an anchor at the span\'s last sequence whose head is not the hash the receipt sealed fails', f'{lines}')
+
+    # 44r — no receipt (an empty ledger), a forged receipt (its sealed hash
+    # rewritten to the anchor's and its hash recomputed, so its record_sig no
+    # longer verifies), and a receipt whose policy check failed: each covers
+    # nothing, and the anchor fails as a missing record.
+    forged = [dict(r) for r in gap]
+    forged[10]['retention_retirement'] = dict(forged[10]['retention_retirement'], last_event_hash='ab' * 32)
+    forged[10]['event_hash'] = recompute_event_hash(forged[10], 10, forged[10]['previous_hash'])
+    heads9 = {0: head_of[0], 9: head_of[9]}
+    p_none, s_none, l_none = judge(gap, heads9, [0, 9], 0, ledger=[])
+    p_forged, s_forged, l_forged = judge(forged, {0: head_of[0], 9: 'ab' * 32}, [0, 9], 0)
+
+    def policy_failed(retired):
+        retired['by_receipt'] = [b[:4] + ('failed',) for b in retired['by_receipt']]
+
+    p_pol, s_pol, l_pol = judge(gap, heads9, [0, 9], 0, tweak=policy_failed)
+    unread = 'FAIL anchor seq=9: cannot read the anchored record'
+    check('44r', not p_none and s_none == FAILED and has(l_none, unread)
+          and not p_forged and s_forged == FAILED and has(l_forged, unread) and has(l_forged, 'FAIL retirement seq=10')
+          and p_pol and s_pol == FAILED and has(l_pol, unread),
+          'an anchor over a retired record fails when no receipt covers it, when the receipt is forged, and when '
+          'the receipt failed its policy check', f'{l_none} {l_forged} {l_pol}')
+
+    # 44s — a missing record outside any retired span still fails.
+    passed, status, lines = judge(gap, {0: head_of[0], 11: head_of[11]}, [0, 11], 11, drop=(11,))
+    check('44s', passed and status == FAILED and has(lines, 'FAIL anchor seq=11: cannot read the anchored record'),
+          'an anchor over a missing record outside every retired span fails, as before', f'{lines}')
+
+    # 44t — a receipt whose record_sig no key checked: the anchor cannot be
+    # judged against it (exit 2), never a pass.
+    def unchecked(retired):
+        retired['unchecked'] = [10]
+
+    passed, status, lines = judge(gap, heads9, [0, 9], 0, tweak=unchecked)
+    check('44t', status == CANNOT_EVALUATE
+          and has(lines, f'ERROR: anchor seq=9: its record is retired under policy revision 1 (policy not checked) '
+                         f'(seq=1..9, receipt seq=10), and no key checked that receipt\'s record_sig'),
+          'an anchor over a span whose receipt no key checked cannot be evaluated', f'{lines}')
+
+    # 44u — the same rule on the discovered path (verify-pack --bucket).
+    passed, status, lines = judge(gap, heads9, [0], 0)
+    check('44u', passed and status == PASSED
+          and has(lines, f'NOTICE anchor seq=9 witnesses=1/1: discovered, not listed: {span}; it matches the '
+                         f'event_hash the retirement receipt sealed'),
+          'an anchor found in storage over a retired record is judged by the same rule', f'{lines}')
     return ok
 
 
@@ -21428,6 +21647,36 @@ def retention_policy_self_test():
           'a hold of the named revision over the span fails by chain, by sequence and by time, and a hold that '
           'begins after the span does not', f'{results} {passed_clear}')
 
+    # 47s — a bucket chain's receipt names its internal chain
+    # (`proxy`); the control plane names an incident hold by the chain its
+    # contradicting head was witnessed on, the bucket chain's own name, which
+    # the verifier reads from the pack's prefix. Such a hold over the span
+    # fails the receipt, so does one on `proxy`; one on another run's chain
+    # does not.
+    run_chain = 'chain_tnt_pxy_909984adf200dcba32e45387_proxy_run_3f1c2b7a9d4e4c1a8b6f2e5d7a9c0b47'
+    other_run = 'chain_tnt_pxy_909984adf200dcba32e45387_proxy_run_00000000000040008000000000000000'
+
+    def bucket_problems(hold_chain):
+        held = revision2(holds=[dict(hold_id='contradiction-' + '4630' * 8, reason_code='incident',
+                                     chain_id=hold_chain, sequences=dict(first=6, last=7), occurred=None)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            revs_held, _, _ = judge_retention_policies([vector[0], ('held.json', signed(held))], [own, vkey], project)
+        payload = dict(chain_id='proxy', store='gcs_worm', first_sequence=1, last_sequence=9,
+                       oldest_occurred_at='2026-01-01T00:00:01Z', newest_occurred_at='2026-01-01T00:00:09Z',
+                       run_started_at='2026-06-01T00:00:00Z', policy_sha256=body_sha(held), policy_revision=2,
+                       retention_rule='monotone', retention_applied_days=60, hold_ids=[])
+        _, problems = check_receipt_against_policy(10, payload, revs_held or {}, sealed_at='2026-06-01T00:00:10Z',
+                                                   pack_chain=chain_for_prefix(f'audit/{run_chain}/'))
+        return problems
+
+    by_name, by_internal, by_other = (bucket_problems(c) for c in (run_chain, 'proxy', other_run))
+    check('47s', any(f'overlaps the span it retires (by chain {run_chain}, sequence seq=6..7)' in p for p in by_name)
+          and any('overlaps the span it retires (by chain proxy, sequence seq=6..7)' in p for p in by_internal)
+          and not by_other,
+          "a hold named by the pack's bucket chain, the name its heads are witnessed under, or by the internal "
+          "chain id reaches a bucket receipt's span; a hold on another run's chain does not",
+          f'{by_name} {by_internal} {by_other}')
+
     # 47j — the schedule decreases: inside a revision; a later revision with
     # less retention than the earlier one; and one whose schedule does not
     # begin with the earlier one's.
@@ -21565,7 +21814,7 @@ def retention_policy_self_test():
           and code_forged == EXIT_FAIL and code_nokey == EXIT_CANNOT_EVALUATE
           and '--retention-policy needs --retention-policy-key' in out_nokey
           and code_rule == EXIT_CANNOT_EVALUATE and code_witness == EXIT_COVERAGE_NOT_ESTABLISHED
-          and 'retention-policy-v1' in VERIFIER_CAPABILITIES and VERIFIER_VERSION == '0.22.0',
+          and 'retention-policy-v1' in VERIFIER_CAPABILITIES and VERIFIER_VERSION == '0.24.0',
           'the command line exits 0 with the policy checked or a revision not supplied and never says complete, 1 '
           'for a forged policy, 2 for a policy with no key or an unknown rule, and 4 for a witness file whose only '
           'head is retired; VERIFIER_CAPABILITIES advertises retention-policy-v1',
@@ -22163,7 +22412,7 @@ def main():
         if stripped_problems and chain_status == PASSED:
             chain_status = CANNOT_EVALUATE
         print()
-        anchor_status = verify_anchors(manifest, fetch, anchor_source, tsa_roots.get, record_times)
+        anchor_status = verify_anchors(manifest, fetch, anchor_source, tsa_roots.get, record_times, retired=retired)
         # The pack against the heads its gateway's control plane witnessed.
         if args.witness:
             print()

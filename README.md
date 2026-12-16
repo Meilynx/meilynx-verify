@@ -676,7 +676,11 @@ the same exit-code precedence.
   signed receipts of the pack's own store, restated by the manifest's
   `retirements` ledger, cover it exactly; any other gap fails. The verdict
   names the retired records and says the retention policy was not checked,
-  unless you supply it ([SPEC.md](SPEC.md) §4.3, §6.11).
+  unless you supply it ([SPEC.md](SPEC.md) §4.3, §6.11). A chain-head
+  anchor kept over a retired record is checked against the receipt that
+  retired it: at the span's last record its head must be the hash the
+  receipt sealed. It is reported as retired and never counted as anchoring
+  coverage ([SPEC.md](SPEC.md) §6.1).
 - `--retention-policy PATH`, with `--retention-policy-key FILE`: check each
   retirement receipt against the signed retention policy revision it names.
   Give the revisions as files, or a directory of `.json` files, and pin the
@@ -685,7 +689,8 @@ the same exit-code precedence.
   key over a statement the verifier builds from the policy's own digest, the
   revisions against each other (linked, retention never decreasing), and
   each receipt against its revision: the digest it names, the retention when
-  it was sealed, and the revision's holds. A copy that is unsigned, forged
+  it was sealed, and the revision's holds (a hold names the chain by the
+  receipt's chain id or by the name the pack's prefix gives it). A copy that is unsigned, forged
   or for another project, and a receipt the policy does not allow, fail
   (exit `1`), including a receipt sealed, or a run started, before the
   revision it names was issued (allowing 300 seconds of clock skew). A receipt whose revision you did not supply still reads as
