@@ -116,15 +116,19 @@ Witness files (SPEC 6.9) and receipts (SPEC 6.10):
 
 Content-stripped Exchange pack (manifest 1.5):
     A pack an Evidence Exchange subscriber receives carries no captured
-    content and no personal data. Its 1.5 manifest says `content: stripped`
+    content, no personal data and no free text (findings, policy
+    and routing reasons, caller labels and the context provenance list are
+    removed too). Its 1.5 manifest says `content: stripped`
     and lists `removed_fields` (STRIPPED_FIELDS below), inside the signed
     bytes. None of those fields is in any record version's hash, so every
     record still recomputes to its stored hash, and a record that sealed its
     content (v1.10 onward) is checked against the digests it sealed, not
     against the removed content. The verifier prints the content line before
     the records and on every verdict line, and cannot evaluate (exit 2) a
-    stripped pack that still carries a removed field or a personal identifier
-    the profile withholds (WITHHELD_FIELDS). A record that cannot be stripped
+    stripped pack that still carries a removed field, a personal identifier
+    the profile withholds (WITHHELD_FIELDS) or a caller-set value sealed in
+    its hash outside the value's closed class (SEALED_SETTABLE_FIELDS). A
+    record that cannot be stripped
     and still verify ships as a hash-only stub: its
     STUB_FIELDS and nothing of its body, listed with the reason in the
     manifest's `stubs`. The verifier checks that a stub's event_hash is the
@@ -200,6 +204,29 @@ Customer conditions verdict:
     instances, and whether a sealed digest binds them. The line's last
     clause is what the pack cannot show: the compile runs in the holder's
     control plane, and the pack carries bundle digests, not bundles.
+
+Evidence format v2 (manifest 2.0):
+    A record of format v2 wraps an earlier record: its hash is taken over
+    the earlier record's own hash and version and over who the record is
+    attributed to (an AI system and its scope, a route before it is bound,
+    or a connection), and each chain starts from a genesis that names its
+    run and chain. This verifier reads records of every earlier version and
+    of v2 in the same walk, and reads a project id in an earlier record as
+    its scope id. A manifest 2.0 is of kind `chain` (one chain of one scope,
+    checked like any pack) or `system`.
+
+    A system package holds one AI system's evidence for a period: a chain
+    pack per scope under scopes/, the run registry's signed roots and key
+    proofs under registry/, the statements the control plane signed under
+    control-plane/, and the signed transitions that bound a route to the
+    system. Pass its manifest alone:
+        python verify-pack.py --manifest system-package/manifest.json
+    The verifier checks every chain pack, then that the package is complete:
+    every chain the registry proves for the system's keys is present and
+    walked to the head the registry lists, and no chain of another system is
+    counted. Records past what an anchored root proves are reported as
+    uncovered (exit 5). `--evidence-keys DIR` reads the gateway attestations
+    of a chain pack from DIR when the pack carries none of its own.
 
 Prerequisites (online mode only):
     pip install google-cloud-storage
@@ -289,7 +316,15 @@ Exit codes (the same in --bucket and --records mode; when several apply,
        was built before that head, or records after its last one were
        removed; nothing in it can say which. Never a pass, and never a
        tampering verdict: get a pack that runs through N. --allow-unsigned
-       does not turn it into 0.
+       does not turn it into 0. A system package also exits 4 when the
+       control plane recorded that it could not establish which runs held
+       one of the system's keys for part of the period.
+    5  uncovered records (system packages only): every record verified and
+       the package is complete as far as the registry proves it, but some
+       records were sealed after the last anchored root that proves their
+       chain. They are listed and are not proven complete. Never a pass.
+       A failure, a cannot-evaluate or a coverage-not-established outranks
+       it; it outranks unsigned.
 
 The GCS bucket uses CMEK encryption; decryption is handled transparently
 by GCS when you authenticate with credentials that have storage.objects.get.
@@ -315,7 +350,9 @@ import sys
 from pathlib import Path
 
 GENESIS_STRING = "meilynx-genesis-v1"
-SUPPORTED_HASH_VERSIONS = {"v1"}
+# v1: a chain of records "v1" to the newest v1.x. v2: a chain of v2 records
+# (the attribution envelope), named by a manifest 2.0.
+SUPPORTED_HASH_VERSIONS = {"v1", "v2"}
 # Manifest schema versions this verifier understands. 1.1 adds the
 # `anchoring` section (chain-head anchors). 1.2 adds
 # `storage_layout` and a per-entry `object` reference, for a chain stored as
@@ -333,7 +370,15 @@ SUPPORTED_HASH_VERSIONS = {"v1"}
 # record's sealed span; the 1.4 fields as in 1.4, `evidence_class` optional.
 # A gap in a 1.6 pack is retired only when its ledger receipts cover it
 # exactly; every other gap fails.
-SUPPORTED_MANIFEST_SCHEMA_VERSIONS = ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6")
+# 2.0 names one chain of one scope (`kind: chain`, the 1.6 fields as in 1.6
+# plus the `chain` object: a v2 chain's claims, or a legacy chain's v1 id and
+# its scope, the version-1 project), or a system package (`kind: system`): a
+# set of chain packs under scopes/, with the registry's signed roots and
+# proofs and the control plane's statements, checked for completeness.
+MANIFEST_V2 = "2.0"
+MANIFEST_KIND_CHAIN = "chain"
+MANIFEST_KIND_SYSTEM = "system"
+SUPPORTED_MANIFEST_SCHEMA_VERSIONS = ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", MANIFEST_V2)
 # The manifest 1.4 evidence classes this verifier reads, with the sentence it
 # prints beside every verdict. A class not listed here cannot be evaluated
 # (exit 2): a label this verifier does not know is never ignored.
@@ -563,6 +608,13 @@ EVIDENCE_MODE_INDEX_FIELDS = ("sequence", "mode", "source")
 # 2), and fails a section without its class or the class without the section,
 # a pack that does not end at the chain head sealed for the backup, and a pack
 # whose restore test the gateway recorded as failed.
+# `evidence-format-v2`: records of format v2 (an earlier record wrapped with
+# its attribution) beside every earlier version, chain heads of format v3 and
+# key attestations of version 2, read in a manifest 2.0 chain pack; a project
+# id in an earlier record reads as its scope id. `system-package-v1`: a
+# manifest 2.0 system package checked complete against the run registry's
+# signed roots and the control plane's statements, with uncovered records
+# reported as exit 5.
 VERIFIER_CAPABILITIES = frozenset(
     {"chain-anchors-v1", "segmented-records-v1", "decision-receipts-v1", "evaluation-trace-v1",
      "data-reach-evidence-v1", "control-plane-chain-v1", "ocsf-export-v1", "customer-scope-v1",
@@ -572,7 +624,7 @@ VERIFIER_CAPABILITIES = frozenset(
      "judgment-verdicts-v2", "control-probe-runs-v1", "judgment-verdicts-v3", "witness-file-v1",
      "verification-receipt-v1", "context-provenance-v1", "provenance-verifications-v1",
      "judgment-verdicts-v4", "retention-retirement-v1", "judgment-verdicts-v5", "pack-source-v1",
-     "restored-backup-evidence-v1", "retention-policy-v1"}
+     "restored-backup-evidence-v1", "retention-policy-v1", "evidence-format-v2", "system-package-v1"}
 )
 # The stripped profile of a manifest 1.5 Exchange pack. Mirror of
 # `exchange::STRIPPED_FIELDS` / `WITHHELD_FIELDS` / `STUB_FIELDS` /
@@ -582,16 +634,30 @@ VERIFIER_CAPABILITIES = frozenset(
 # WITHHELD_FIELDS hold a personal identifier inside a record's hash, so a
 # record with one set ships as a hash-only stub: STUB_FIELDS, nothing else.
 CONTENT_STRIPPED = "stripped"
+# Findings (and an MCP record's finding
+# summary), the policy and routing reasons,
+# the caller labels and the context provenance list are free text and are
+# removed too; SEALED_SETTABLE_FIELDS are caller- or author-set values inside
+# a record's hash, which a stripped record keeps only inside their class (a
+# record with one outside it ships as a stub, `sealed_caller_text`).
 STRIPPED_FIELDS = (
+    "content.provenance",
     "customer_id",
     "end_user_id",
+    "feature",
+    "findings",
     "identity.asserted",
+    "mcp_event.finding_summary",
     "messages",
+    "policy_reason",
     "raw_request",
     "raw_response",
     "response_text",
+    "route_reason",
     "tags_json",
     "tool_calls",
+    "trace_id",
+    "workflow",
 )
 WITHHELD_FIELDS = ("auth_session.user_email",)
 STUB_FIELDS = (
@@ -604,7 +670,92 @@ STUB_REASONS = {
     "sealed_personal_identifier": "seals a personal identifier inside its hash",
     "email_address": "keeps an email address in a field its hash or a sealed digest covers",
     "unreadable_record": "does not parse",
+    "sealed_caller_text": "seals a caller-set value outside its closed class inside its hash",
 }
+# Mirror of `exchange::SEALED_SETTABLE_FIELDS` (path, class name).
+SEALED_SETTABLE_FIELDS = (
+    ("request_id", "opaque_id"),
+    ("join_context.correlation_id", "opaque_id"),
+    ("join_context.session_id", "opaque_id"),
+    ("join_context.agent_name", "none"),
+    ("mcp_event.tool_name", "none"),
+    ("mcp_event.jsonrpc_id", "none"),
+    ("mcp_event.traceparent", "traceparent"),
+    ("mcp_event.reason", "rule_reference"),
+    ("compliance_record.external_type", "gateway_record_type"),
+)
+# Mirror of `exchange::GATEWAY_RECORD_TYPES`.
+GATEWAY_RECORD_TYPES = ("connector_state",)
+# Mirror of `exchange::RULE_REFERENCE_LITERALS` / `RULE_REFERENCE_FAMILIES` /
+# `RULE_ID_MAX_LEN`: the upload allowlist's `rule_reference` class
+# (contracts/control-plane-upload-allowlist.v1.json).
+RULE_REFERENCE_LITERALS = (
+    "allow", "mcp_catalog_drift", "mcp_catalog_injection_tier1", "mcp_catalog_injection_tier2",
+    "out_of_membership", "passthrough_p1", "quota_exceeded", "rate_limited", "rbac_deny_by_default",
+    "session_credential_mismatch", "session_not_established", "sse_channel_open", "upstream_circuit_open",
+    "upstream_error", "upstream_http_error", "upstream_malformed_response", "upstream_malformed_tools_list",
+    "upstream_result_too_large", "upstream_unreachable",
+)
+RULE_REFERENCE_FAMILIES = (
+    "blocked_by_indirect_injection_rule", "blocked_by_mnpi_rule", "blocked_by_phi_rule", "blocked_by_pii_rule",
+    "blocked_by_rule", "blocked_by_sar_confidentiality_rule", "blocked_by_secrets_rule", "fail_closed_on_error",
+    "indirect_injection_classifier_unavailable", "indirect_injection_fail_closed_on_error", "judgment_hold",
+    "judgment_hold_denied", "judgment_hold_expired", "judgment_hold_released", "judgment_hold_spent",
+    "mnpi_classifier_unavailable", "mnpi_fail_closed_on_error", "phi_classifier_unavailable",
+    "phi_fail_closed_on_error", "rbac_allow", "rbac_deny", "rbac_require_approval_hold",
+    "rbac_require_approval_hold_denied", "rbac_require_approval_hold_expired",
+    "rbac_require_approval_hold_released", "rbac_require_approval_hold_spent", "rbac_require_attestation_denied",
+    "redacted_by_rule", "sar_confidentiality_fail_closed_on_error",
+)
+RULE_ID_MAX_LEN = 256
+_HEX = frozenset("0123456789abcdefABCDEF")
+_LOWER_HEX = frozenset("0123456789abcdef")
+_RULE_ID_FIRST = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+_RULE_ID_CHARS = _RULE_ID_FIRST | frozenset(".-")
+
+
+def _is_hex(s, low, high):
+    return low <= len(s) <= high and all(c in _HEX for c in s)
+
+
+def _is_uuid(s):
+    return len(s) == 36 and all((c == '-') if i in (8, 13, 18, 23) else (c in _HEX) for i, c in enumerate(s))
+
+
+def sealed_class_admits(cls, value):
+    """Whether a sealed caller-set `value` may stay in a stripped record
+    under class `cls`. Mirror of `exchange::SealedClass::admits`: null and
+    the empty string carry nothing and pass; any other non-string fails."""
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    if value == "":
+        return True
+    if cls == "opaque_id":
+        bare = value
+        for prefix in ("control-probe-", "probe-"):
+            if value.startswith(prefix):
+                bare = value[len(prefix):]
+                break
+        return (_is_uuid(bare)
+                or (value.startswith("pr_") and _is_hex(value[3:], 32, 32))
+                # An all-digit string is a number a caller chose (a card or
+                # account number), never an id the gateway mints.
+                or (_is_hex(value, 16, 64) and not value.isdigit()))
+    if cls == "traceparent":
+        parts = value.split('-')
+        return (len(parts) == 4 and [len(p) for p in parts] == [2, 32, 16, 2]
+                and all(c in _LOWER_HEX for p in parts for c in p))
+    if cls == "rule_reference":
+        if value in RULE_REFERENCE_LITERALS:
+            return True
+        family, sep, rule_id = value.partition(':')
+        return (sep == ':' and family in RULE_REFERENCE_FAMILIES and 0 < len(rule_id) <= RULE_ID_MAX_LEN
+                and rule_id[0] in _RULE_ID_FIRST and all(c in _RULE_ID_CHARS for c in rule_id))
+    if cls == "gateway_record_type":
+        return value in GATEWAY_RECORD_TYPES
+    return False
 # OCSF mapping contract versions this verifier reads (contracts/ocsf-mapping.v1.json).
 # `1+gateway-evidence-key-v1` is mapping 1 in a manifest signed by the gateway
 # evidence key: a verifier from before it reads only
@@ -1440,7 +1591,8 @@ def check_compliance_record(event, stripped=frozenset()):
     the stored record carries `content_base64`, the decoded bytes hash to
     `content_sha256` and measure `content_bytes`. `stripped` names the fields
     a content-stripped Exchange pack removed; when `raw_response` is among
-    them only the findings are checked. Returns a
+    them it is not checked, and when `findings` is neither are
+    they: their sealed digest and count are inside the hash. Returns a
     list of problems; empty means the record checks out. Records on any other
     schema version return no problems."""
     if (event.get('schema_version') or 'v1') != 'v1.20':
@@ -1472,6 +1624,10 @@ def check_compliance_record(event, stripped=frozenset()):
                     problems.append(
                         f"compliance record {rid}: stored content is {len(raw)} bytes, not the sealed content_bytes"
                     )
+    if 'findings' in stripped:
+        # A content-stripped pack removed the findings (free
+        # text); findings_sha256 and findings_count are inside the hash.
+        return problems
     findings = event.get('findings') or []
     got = sha256_jcs(compliance_findings_projection(findings))
     if got != fields.get('findings_sha256'):
@@ -3001,11 +3157,11 @@ def control_plane_manifest_problem(manifest):
     problem (a verification failure)."""
     version = manifest.get('schema_version', '1.0')
     section = manifest.get('control_plane')
-    if version not in ('1.3', '1.4', '1.5', '1.6'):
+    if version not in ('1.3', '1.4', '1.5', '1.6', '2.0'):
         if section is not None:
-            return f"manifest {version} carries a control_plane section, which only 1.3 to 1.6 define"
+            return f"manifest {version} carries a control_plane section, which only 1.3 to 2.0 define"
         return None
-    if version in ('1.4', '1.5', '1.6') and section is None:
+    if version in ('1.4', '1.5', '1.6', '2.0') and section is None:
         return None
     if section is None:
         return f"manifest {version} has no control_plane section"
@@ -3372,6 +3528,13 @@ def conditions_verdict(digest, manifest, records, cp_records, supplied=None, rep
         shown = ', '.join(map(str, stubbed[:20])) + (', ...' if len(stubbed) > 20 else '')
         report(f"NOTE: {len(stubbed)} hash-only stub(s) (seq {shown}) carry no timestamp, kind or findings, so the "
                f"conditions verdict does not place them in the window or count them.")
+    # A content-stripped pack removed every record's findings and
+    # MCP finding summary, so an exception named only there is not seen; a
+    # decision named in the sealed evaluation trace still is.
+    if pack_is_stripped(manifest):
+        report("NOTE: this pack is content-stripped: findings and MCP finding summaries were removed, so only "
+               "decisions in the sealed evaluation trace are read for exceptions; zero exceptions here does not "
+               "show that no finding named an instance.")
     in_pack = find_acceptance(cp_records, digest) if cp_records else None
     status = PASSED
     where = None
@@ -3744,8 +3907,9 @@ def check_llm_content(event, stripped=frozenset()):
     `stripped` names the fields a content-stripped Exchange pack
     removed (STRIPPED_FIELDS). An axis whose content was removed is not
     re-derived: its sealed digest is inside the hash, which the walk
-    recomputes, and that is all a stripped pack can show of it. The findings
-    axis is kept and checked.
+    recomputes, and that is all a stripped pack can show of it. The
+    findings axis is removed too (free text), so its digest is not
+    re-derived on a stripped record either.
 
     v1.16 and v1.18 carry the same presence-tagged content block
     forward (CONTENT_ATTESTATION_VERSIONS), so their records get the v1.12
@@ -3778,7 +3942,9 @@ def check_llm_content(event, stripped=frozenset()):
     elif response_text is not None:
         problems.append('response_text present but no stored_response_sha256 was sealed')
     findings_digest = content.get('findings_sha256_jcs')
-    if findings_digest is not None and sha256_jcs(event.get('findings') or []) != findings_digest:
+    if 'findings' in stripped:
+        pass
+    elif findings_digest is not None and sha256_jcs(event.get('findings') or []) != findings_digest:
         problems.append('findings do not match findings_sha256_jcs (the findings were changed after sealing)')
     tool_calls = event.get('tool_calls')
     stored_tool_calls = content.get('stored_tool_calls_sha256_jcs')
@@ -4248,6 +4414,7 @@ def _has_provenance(content):
 # ---------------------------------------------------------------------------
 
 PROVENANCE_CONTENT_NOT_RETAINED = 'content not retained: list integrity only'
+PROVENANCE_LIST_STRIPPED = 'provenance list removed (content-stripped pack): its sealed digest only'
 PROVENANCE_KINDS = ('tool_result', 'declared_context')
 
 
@@ -4334,6 +4501,11 @@ def check_context_provenance(event, stripped=frozenset()):
     sealed = content.get('provenance_sha256_jcs')
     if listing is None and sealed is None:
         return [], []
+    # A content-stripped pack removed the list (its labels are
+    # the caller's tool names and source ids); its sealed digest is inside
+    # the hash, which the walk recomputes, and that is all the pack shows.
+    if 'content.provenance' in stripped:
+        return [], ([PROVENANCE_LIST_STRIPPED] if sealed is not None else [])
     if listing is None:
         return ['provenance_sha256_jcs sealed but the record stores no provenance list'], []
     if sealed is None:
@@ -4815,6 +4987,356 @@ CONTENT_ATTESTATION_VERSIONS = ('v1.10', 'v1.11', 'v1.12', 'v1.16', 'v1.18', 'v1
 CONTENT_PRESENCE_TAGGED_VERSIONS = ('v1.12', 'v1.16', 'v1.18', 'v1.19', 'v1.25')
 
 
+# ---------------------------------------------------------------------------
+# Record schema "v2": the attribution envelope
+#
+# A v2 record is the flat record of its inner version ("v1" to the newest
+# v1.x) with schema_version "v2", that version in `inner_schema_version` and
+# the attribution claims in `attribution`; event_hash, previous_hash and
+# sequence_number stay where they are. The inner record hashes under its own
+# version, with previous_hash the previous v2 event_hash. The v2 event_hash is
+#   SHA-256("meilynx.audit.record.v2\0" || lp(inner_schema_version)
+#           || the inner event hash as 64 lowercase hex characters
+#           || lp(each required claim) || opt(each optional claim))
+# in the order of V2_REQUIRED_CLAIMS and V2_OPTIONAL_CLAIMS, where lp is a
+# u32 little-endian byte length then the UTF-8 bytes and opt is 0x00 when the
+# claim is absent, else 0x01 || lp. A v2 chain starts at
+# SHA-256("meilynx-genesis-v2\0" || lp(run_id) || lp(chain_id)). The chain id
+# and the claims must say the same thing, and a v1 chain id (proxy, shadow,
+# coverage, ...) never names a v2 chain, so the id alone says which format a
+# chain holds. Every earlier record version verifies as before.
+# ---------------------------------------------------------------------------
+
+RECORD_V2_SCHEMA_VERSION = 'v2'
+RECORD_V2_DOMAIN = b'meilynx.audit.record.v2\x00'
+GENESIS_V2_DOMAIN = b'meilynx-genesis-v2\x00'
+V2_SEALER_KINDS = ('gateway', 'collector')
+# state: (claims it requires, claims it forbids).
+V2_ATTRIBUTION_STATES = {
+    'bound': (('scope_id', 'ai_system_id'), ()),
+    'draft': (('scope_id', 'ai_system_id'), ()),
+    'unbound': (('route_id', 'route_epoch'), ('scope_id', 'ai_system_id')),
+    'connection': (('connection_id',), ('scope_id', 'ai_system_id', 'route_id', 'route_epoch')),
+    'sealer': ((), ('scope_id', 'ai_system_id', 'route_id', 'route_epoch', 'connection_id')),
+}
+V2_REQUIRED_CLAIMS = ('run_id', 'chain_id', 'org_id', 'cell_id', 'sealer_kind', 'sealer_id', 'environment',
+                      'attribution_state')
+V2_OPTIONAL_CLAIMS = ('scope_id', 'ai_system_id', 'route_id', 'route_epoch', 'connection_id')
+V2_CHAIN_SOURCES = ('proxy', 'shadow')
+V2_CHAIN_ID_MAX_BYTES = 128
+_V2_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
+_V2_EPOCH_RE = re.compile(r'0|[1-9][0-9]{0,9}')
+
+
+def _lp(text):
+    """u32 little-endian byte length, then the UTF-8 bytes."""
+    raw = text.encode('utf-8')
+    return struct.pack('<I', len(raw)) + raw
+
+
+def _opt(text):
+    """0x00 when absent; 0x01 || lp(text) when present."""
+    return b'\x00' if text is None else b'\x01' + _lp(text)
+
+
+def _v2_id(text):
+    return isinstance(text, str) and _V2_ID_RE.fullmatch(text) is not None
+
+
+def _v2_epoch(text):
+    return isinstance(text, str) and _V2_EPOCH_RE.fullmatch(text) is not None
+
+
+def v2_chain_id_problem(chain_id):
+    """None when chain_id is a v2 chain id, else the reason. The grammar:
+    s.{scope}.proxy, r.{route}.{epoch}.proxy, c.{connection}.{scope}.{source},
+    c.{connection}.{source}, e.{connection}.{endpoint}.{epoch}.{source},
+    g.proxy and g.shadow; ids are 1 to 64 of [A-Za-z0-9_-], epochs are
+    decimal with no leading zero and at most 10 digits."""
+    if not isinstance(chain_id, str) or not chain_id.isascii() or len(chain_id) > V2_CHAIN_ID_MAX_BYTES:
+        return 'is not ASCII of at most 128 bytes'
+    parts = chain_id.split('.')
+    tag, n = parts[0], len(parts)
+    if tag == 's' and n == 3 and _v2_id(parts[1]) and parts[2] == 'proxy':
+        return None
+    if tag == 'r' and n == 4 and _v2_id(parts[1]) and _v2_epoch(parts[2]) and parts[3] == 'proxy':
+        return None
+    if tag == 'c' and n == 4 and all(_v2_id(p) for p in parts[1:]):
+        return None
+    if tag == 'c' and n == 3 and all(_v2_id(p) for p in parts[1:]):
+        return None
+    if tag == 'e' and n == 5 and _v2_id(parts[1]) and _v2_id(parts[2]) and _v2_epoch(parts[3]) and _v2_id(parts[4]):
+        return None
+    if tag == 'g' and n == 2 and parts[1] in V2_CHAIN_SOURCES:
+        return None
+    return 'does not match the v2 chain id grammar'
+
+
+def v2_registry_key(chain_id):
+    """The registry key a v2 chain is listed under in its run's registry."""
+    parts = chain_id.split('.')
+    tag = parts[0]
+    if tag == 's':
+        return f'scope:{parts[1]}'
+    if tag == 'r':
+        return f'route:{parts[1]}:{parts[2]}'
+    if tag == 'c' and len(parts) == 4:
+        return f'scope:{parts[2]}'
+    if tag == 'c':
+        return f'connection:{parts[1]}'
+    if tag == 'e':
+        return f'endpoint:{parts[1]}:{parts[2]}:{parts[3]}'
+    return 'sealer'
+
+
+def _v2_chain_binds_claims(a):
+    """None when the chain id and the attribution claims say the same thing."""
+    parts = a['chain_id'].split('.')
+    tag, state, kind = parts[0], a['attribution_state'], a['sealer_kind']
+    if tag == 's':
+        if kind != 'gateway' or state not in ('bound', 'draft') or a.get('scope_id') != parts[1]:
+            return 'an s. chain holds a gateway\'s bound or draft records of its own scope'
+        if a.get('connection_id') is not None:
+            return 'a gateway record names no connection'
+    elif tag == 'r':
+        if (kind != 'gateway' or state != 'unbound'
+                or (a.get('route_id'), a.get('route_epoch')) != (parts[1], parts[2])):
+            return 'an r. chain holds a gateway\'s unbound records of its own route and epoch'
+        if a.get('connection_id') is not None:
+            return 'a gateway record names no connection'
+    elif tag == 'c' and len(parts) == 4:
+        if (kind != 'collector' or state not in ('bound', 'draft') or a.get('connection_id') != parts[1]
+                or a.get('scope_id') != parts[2]):
+            return 'a c.{connection}.{scope} chain holds a collector\'s bound or draft records of both'
+    elif tag == 'c':
+        if kind != 'collector' or state != 'connection' or a.get('connection_id') != parts[1]:
+            return 'a c.{connection} chain holds a collector\'s connection records'
+    elif tag == 'e':
+        if (kind != 'collector' or state != 'unbound' or a.get('connection_id') != parts[1]
+                or (a.get('route_id'), a.get('route_epoch')) != (parts[2], parts[3])):
+            return 'an e. chain holds a collector\'s unbound records of its endpoint and epoch'
+    elif tag == 'g':
+        if state != 'sealer':
+            return 'a g. chain holds the sealer\'s own records'
+    return None
+
+
+def v2_attribution_problem(a):
+    """None when `a` is a well-formed attribution whose claims agree with its
+    chain id, else the reason. Unknown members, states and sealer kinds are
+    refused; a present optional claim is a non-empty string."""
+    if not isinstance(a, dict):
+        return 'a v2 record carries an attribution object'
+    for k in V2_REQUIRED_CLAIMS:
+        if not isinstance(a.get(k), str) or a[k] == '':
+            return f'missing {k}'
+    unknown = sorted(set(a) - set(V2_REQUIRED_CLAIMS) - set(V2_OPTIONAL_CLAIMS))
+    if unknown:
+        return f'unknown member {unknown[0]}'
+    if a['sealer_kind'] not in V2_SEALER_KINDS:
+        return f"unknown sealer_kind {a['sealer_kind']!r}"
+    state = V2_ATTRIBUTION_STATES.get(a['attribution_state'])
+    if state is None:
+        return f"unknown attribution_state {a['attribution_state']!r}"
+    for k in V2_OPTIONAL_CLAIMS:
+        if a.get(k) is not None and (not isinstance(a[k], str) or a[k] == ''):
+            return f'{k} must be a non-empty string when present'
+    required, forbidden = state
+    for k in required:
+        if a.get(k) is None:
+            return f"{a['attribution_state']} requires {k}"
+    for k in forbidden:
+        if a.get(k) is not None:
+            return f"{a['attribution_state']} forbids {k}"
+    if a.get('route_epoch') is not None and not _v2_epoch(a['route_epoch']):
+        return 'route_epoch is not a decimal epoch'
+    problem = v2_chain_id_problem(a['chain_id'])
+    if problem is not None:
+        return f'chain_id {problem}'
+    return _v2_chain_binds_claims(a)
+
+
+def record_v2_event_hash(inner_schema_version, inner_event_hash, attribution):
+    """The v2 event_hash over the inner event hash and the claims."""
+    if not (isinstance(inner_event_hash, str) and len(inner_event_hash) == 64
+            and all(c in '0123456789abcdef' for c in inner_event_hash)):
+        raise ValueError('the inner event hash is not 64 lowercase hex characters')
+    out = RECORD_V2_DOMAIN + _lp(inner_schema_version) + inner_event_hash.encode('ascii')
+    for k in V2_REQUIRED_CLAIMS:
+        out += _lp(attribution[k])
+    for k in V2_OPTIONAL_CLAIMS:
+        out += _opt(attribution.get(k))
+    return hashlib.sha256(out).hexdigest()
+
+
+def genesis_v2_hash(run_id, chain_id):
+    """The previous_hash of a v2 chain's first record."""
+    return hashlib.sha256(GENESIS_V2_DOMAIN + _lp(run_id) + _lp(chain_id)).hexdigest()
+
+
+def is_record_v2(event):
+    return isinstance(event, dict) and event.get('schema_version') == RECORD_V2_SCHEMA_VERSION
+
+
+def inner_record_view(event):
+    """The record the checks after the hash read: for a v2 record, its inner
+    record (schema_version the inner version) with the attribution beside it;
+    any other record as it is. record_hash_version reads the view back as v2."""
+    if not is_record_v2(event):
+        return event
+    inner = {k: v for k, v in event.items() if k != 'inner_schema_version'}
+    inner['schema_version'] = event.get('inner_schema_version')
+    return inner
+
+
+def record_hash_version(record):
+    """The hash version a signed chain head names for a walked record: v2 for
+    a v2 record (walked as its inner view, which keeps the attribution), else
+    the record's schema_version."""
+    if isinstance(record.get('attribution'), dict):
+        return RECORD_V2_SCHEMA_VERSION
+    return record.get('schema_version')
+
+
+# The manifest 2.0 chain object: the claims every record of a v2 chain
+# carries, then the registry key and the claims the chain id binds.
+V2_CHAIN_FIXED_CLAIMS = ('run_id', 'chain_id', 'org_id', 'cell_id', 'sealer_kind', 'sealer_id', 'environment')
+
+
+def manifest_chain_v2_error(manifest):
+    """None when a manifest names its chain the way its hash_version needs,
+    else the problem (the pack cannot be evaluated). A v2 chain needs a
+    manifest 2.0 whose `chain` states the chain's fixed claims, its registry
+    key and the claims its id binds; a legacy chain in a manifest 2.0 names
+    its v1 chain id and its scope (the version-1 project)."""
+    if manifest.get('schema_version') != MANIFEST_V2:
+        return (f"hash_version {manifest.get('hash_version')!r} needs a manifest {MANIFEST_V2} (this one is "
+                f"{manifest.get('schema_version', '1.0')!r})")
+    chain = manifest.get('chain')
+    if not isinstance(chain, dict):
+        return 'a manifest 2.0 of kind chain carries a chain object'
+    if manifest.get('hash_version') != 'v2':
+        if set(chain) != {'chain_id', 'scope_id'} or not all(isinstance(v, str) and v for v in chain.values()):
+            return 'a manifest 2.0 of a legacy (v1) chain names exactly chain.chain_id and chain.scope_id'
+        if v2_chain_id_problem(chain['chain_id']) is None:
+            return f"chain {chain['chain_id']!r} is a v2 chain id, which hash_version v1 never names"
+        return None
+    allowed = set(V2_CHAIN_FIXED_CLAIMS) | {'registry_key'} | set(V2_OPTIONAL_CLAIMS)
+    unknown = sorted(set(chain) - allowed)
+    if unknown:
+        return f'manifest 2.0 chain.{unknown[0]} is not a member this verifier reads'
+    for k in V2_CHAIN_FIXED_CLAIMS + ('registry_key',):
+        if not isinstance(chain.get(k), str) or not chain[k]:
+            return f'manifest 2.0 chain.{k} is missing'
+    for k in V2_OPTIONAL_CLAIMS:
+        if k in chain and (not isinstance(chain[k], str) or not chain[k]):
+            return f'manifest 2.0 chain.{k} is not a non-empty string'
+    problem = v2_chain_id_problem(chain['chain_id'])
+    if problem:
+        return f"manifest 2.0 chain.chain_id {chain['chain_id']!r} {problem}"
+    if chain['sealer_kind'] not in V2_SEALER_KINDS:
+        return f"manifest 2.0 chain.sealer_kind {chain['sealer_kind']!r} is not one of {', '.join(V2_SEALER_KINDS)}"
+    if chain['registry_key'] != v2_registry_key(chain['chain_id']):
+        return (f"manifest 2.0 chain.registry_key {chain['registry_key']!r} is not the key of chain "
+                f"{chain['chain_id']} ({v2_registry_key(chain['chain_id'])})")
+    parts = chain['chain_id'].split('.')
+    bound = {'s': {'scope_id': parts[1]}, 'r': {'route_id': parts[1], 'route_epoch': parts[2] if len(parts) > 2 else None},
+             'e': {'connection_id': parts[1], 'route_id': parts[2] if len(parts) > 2 else None,
+                   'route_epoch': parts[3] if len(parts) > 3 else None}}.get(parts[0], {})
+    if parts[0] == 'c':
+        bound = {'connection_id': parts[1], **({'scope_id': parts[2]} if len(parts) == 4 else {})}
+    for k, v in bound.items():
+        if chain.get(k) != v:
+            return f"manifest 2.0 chain.{k} {chain.get(k)!r} is not what chain {chain['chain_id']} binds ({v!r})"
+    if isinstance(manifest.get('org_id'), str) and manifest['org_id'] != chain['org_id']:
+        return f"the manifest names org_id {manifest['org_id']!r}; its chain names {chain['org_id']!r}"
+    return None
+
+
+def record_format_problem(event, v2_chain):
+    """None when a record's format is its chain's, else the failure: a v2
+    chain holds only v2 records carrying the chain's own claims, and a v1
+    chain holds no v2 record."""
+    if v2_chain is None:
+        if is_record_v2(event):
+            return 'a v2 record on a v1 chain (a v1 chain holds no v2 record)'
+        return None
+    if not is_record_v2(event):
+        return (f"a {event.get('schema_version') or 'v1'!r} record on v2 chain {v2_chain['chain_id']} (a v2 chain "
+                f"holds only v2 records)")
+    a = event.get('attribution')
+    if not isinstance(a, dict):
+        return 'the v2 record carries no attribution object'
+    for k in V2_CHAIN_FIXED_CLAIMS:
+        if a.get(k) != v2_chain[k]:
+            return f"the record's attribution names {k} {a.get(k)!r}; the pack's chain is {v2_chain[k]!r}"
+    return None
+
+
+def manifest_scope_id(manifest):
+    """The scope a pack names: a 2.0 manifest's chain.scope_id, an earlier
+    manifest's project_id (a version-1 project is its scope), or None."""
+    if manifest.get('schema_version') == MANIFEST_V2:
+        chain = manifest.get('chain')
+        scope = chain.get('scope_id') if isinstance(chain, dict) else None
+    else:
+        scope = manifest.get('project_id')
+    return scope if isinstance(scope, str) and scope else None
+
+
+def manifest_v2_error(manifest):
+    """None when a manifest's 2.0 members are where its version says, else
+    the message to print before exiting 2. A 2.0 manifest is of kind chain
+    or system and names its scope in its chain, never a project_id."""
+    version = manifest.get('schema_version', '1.0')
+    if version != MANIFEST_V2:
+        for k in ('kind', 'chain'):
+            if k in manifest:
+                return f'manifest {version} carries {k}, which only {MANIFEST_V2} defines'
+        if manifest.get('hash_version') == RECORD_V2_SCHEMA_VERSION:
+            return f'hash_version v2 needs a manifest {MANIFEST_V2}'
+        return None
+    kind = manifest.get('kind')
+    if kind not in (MANIFEST_KIND_CHAIN, MANIFEST_KIND_SYSTEM):
+        return f'manifest {MANIFEST_V2} kind {kind!r} is not {MANIFEST_KIND_CHAIN!r} or {MANIFEST_KIND_SYSTEM!r}'
+    if 'project_id' in manifest:
+        return f'a manifest {MANIFEST_V2} names its scope in chain.scope_id, never a project_id'
+    if kind == MANIFEST_KIND_SYSTEM:
+        return system_package_manifest_error(manifest)
+    if manifest.get('hash_version') not in SUPPORTED_HASH_VERSIONS:
+        return None  # the walk reports an unknown hash_version
+    return manifest_chain_v2_error(manifest)
+
+
+def chain_scope_line(manifest):
+    """The CHAIN line a 2.0 chain pack prints: its chain and what it is of."""
+    chain = manifest['chain']
+    if manifest.get('hash_version') != RECORD_V2_SCHEMA_VERSION:
+        return (f"CHAIN: {chain['chain_id']} (a version-1 chain of scope {chain['scope_id']}, named project "
+                f"{chain['scope_id']} by version-1 records)")
+    of = ', '.join(f'{k} {chain[k]}' for k in V2_OPTIONAL_CLAIMS if k in chain)
+    return (f"CHAIN: {chain['chain_id']} of run {chain['run_id']}, sealed by {chain['sealer_kind']} "
+            f"{chain['sealer_id']} in cell {chain['cell_id']} ({chain['environment']})" + (f'; {of}' if of else ''))
+
+
+def chain_head_against_manifest(statement, manifest):
+    """None when a signed v3 head of the pack's own v2 chain names the
+    chain's claims as the manifest states them, else the problem. A head of
+    another chain is judged where the walk judges it (not judged here)."""
+    chain = manifest.get('chain') if manifest.get('hash_version') == RECORD_V2_SCHEMA_VERSION else None
+    if (statement.get('format') != CHAIN_HEAD_V3_FORMAT or not isinstance(chain, dict)
+            or statement.get('chain_id') != chain.get('chain_id')):
+        return None
+    for k in ('run_id', 'sealer_kind', 'sealer_id', 'environment', 'registry_key', 'scope_id', 'route_id',
+              'route_epoch', 'connection_id'):
+        if statement.get(k) != chain.get(k):
+            return f"names {k} {statement.get(k)!r}; the pack's chain is {chain.get(k)!r}"
+    for k in ('org_id', 'cell_id'):
+        if k in statement and statement[k] != chain.get(k):
+            return f"names {k} {statement[k]!r}; the pack's chain is {chain.get(k)!r}"
+    return None
+
+
 def compute_event_hash_dispatch(
     schema_version,
     sequence_number, timestamp_utc, event_id, request_id,
@@ -4827,14 +5349,41 @@ def compute_event_hash_dispatch(
     evaluation_trace=None, customer=None, policy_version=None, model_executed=None,
     compliance_record=None, judgment_verdict=None, control_probe_run=None,
     provenance_verification=None, retention_retirement=None,
+    inner_schema_version=None, attribution=None,
 ):
     """Python mirror of compute_event_hash_dispatch in sqlite.rs.
 
     Backwards compatibility contract:
       - "v1" / "v1.1" → legacy compute_event_hash (15-field, frozen).
       - "v1.2" → compute_event_hash_v1_2_* based on event_kind.
+      - "v2" → the attribution envelope around the inner version's hash.
       - Unknown → raise ValueError (forward-compat guard, matches Rust).
     """
+    # The attribution envelope: the inner record hashes under its own
+    # version, then the claims are hashed around it. Only a v2 record carries
+    # the envelope members; on any other they would ride the record unhashed.
+    if schema_version == 'v2':
+        if not (isinstance(inner_schema_version, str) and inner_schema_version.startswith('v1')):
+            raise ValueError(f"a v2 record's inner_schema_version must name a v1 record version, not "
+                             f"{inner_schema_version!r}")
+        problem = v2_attribution_problem(attribution)
+        if problem is not None:
+            raise ValueError(f"the v2 record's attribution is refused: {problem}")
+        inner_hash = compute_event_hash_dispatch(
+            inner_schema_version, sequence_number, timestamp_utc, event_id, request_id, model_requested, action,
+            input_tokens, output_tokens, total_tokens, cache_creation_input_tokens, cache_read_input_tokens,
+            cached_input_tokens, reasoning_tokens, estimated_cost_usd, previous_hash, event_kind=event_kind,
+            auth_session=auth_session, admin_action=admin_action, mcp_event=mcp_event, coverage=coverage,
+            join_context=join_context, content=content, identity=identity,
+            coverage_key_inventory=coverage_key_inventory, decision_receipt=decision_receipt,
+            evaluation_trace=evaluation_trace, customer=customer, policy_version=policy_version,
+            model_executed=model_executed, compliance_record=compliance_record, judgment_verdict=judgment_verdict,
+            control_probe_run=control_probe_run, provenance_verification=provenance_verification,
+            retention_retirement=retention_retirement)
+        return record_v2_event_hash(inner_schema_version, inner_hash, attribution)
+    if inner_schema_version is not None or attribution is not None:
+        raise ValueError(f"a {schema_version!r} record carries inner_schema_version or attribution, which only a "
+                         f"v2 record hashes")
     # Fail closed. The customer block enters only the
     # v1.18 preimage (both lanes); anywhere else it would ride the record
     # unhashed, and a v1.18 tag without it has no defined preimage. A block the
@@ -7927,8 +8476,11 @@ def run_self_test():
     notes_only = [
         check_context_provenance(redacted),
         check_context_provenance(hash_only),
-        check_context_provenance(intact, frozenset(STRIPPED_FIELDS)),
     ]
+    # A stripped pack removes the list (its labels are caller
+    # tool names and source ids) and keeps its sealed digest.
+    stripped_list = dict(intact, content={k: v for k, v in intact['content'].items() if k != 'provenance'})
+    stripped_note = check_context_provenance(stripped_list, frozenset(STRIPPED_FIELDS))
     entries_are_the_blocks = all(
         provenance_block_bytes(_V1_25_PROVENANCE_MESSAGES, _locator_key(e['locator'])) is not None
         and hashlib.sha256(provenance_block_bytes(_V1_25_PROVENANCE_MESSAGES, _locator_key(e['locator']))).hexdigest() == e['sha256']
@@ -7940,12 +8492,15 @@ def run_self_test():
             and check_context_provenance(intact) == ([], [])
             and all(caught.values())
             and all(r == ([], [PROVENANCE_CONTENT_NOT_RETAINED]) for r in notes_only)
+            and stripped_note == ([], [PROVENANCE_LIST_STRIPPED])
             and check_context_provenance(dict(intact, schema_version='v1.19')) == ([], [])):
         print('SELF-TEST assertion 42d PASS: the provenance list is checked for integrity always, '
-              'against the blocks where the content is retained, and is a note otherwise')
+              'against the blocks where the content is retained, is a note otherwise, and in a stripped '
+              'pack is removed with its digest kept')
     else:
         print(f'SELF-TEST assertion 42d FAIL: intact {check_context_provenance(intact)}, caught {caught}, '
-              f'notes {notes_only}, entries are the blocks {entries_are_the_blocks}', file=sys.stderr)
+              f'notes {notes_only}, stripped {stripped_note}, entries are the blocks {entries_are_the_blocks}',
+              file=sys.stderr)
         ok = False
 
     # Assertion 42e — the v1.25 provenance.verification fixture (direct fn and
@@ -8978,6 +9533,8 @@ def recompute_event_hash(event, seq, previous_hash):
         control_probe_run=event.get('control_probe_run'),
         provenance_verification=event.get('provenance_verification'),
         retention_retirement=event.get('retention_retirement'),
+        inner_schema_version=event.get('inner_schema_version'),
+        attribution=event.get('attribution'),
     )
 
 
@@ -9396,7 +9953,7 @@ def manifest_storage_layout_error(manifest):
     one only when its chain is segmented), else the message to print
     before exiting 2."""
     version = manifest.get("schema_version")
-    if version != "1.2" and not (version in ("1.3", "1.4", "1.5", "1.6") and "storage_layout" in manifest):
+    if version != "1.2" and not (version in ("1.3", "1.4", "1.5", "1.6", "2.0") and "storage_layout" in manifest):
         return None
     layout = manifest.get("storage_layout")
     if layout in STORAGE_LAYOUTS:
@@ -9430,7 +9987,7 @@ def manifest_references_objects(manifest):
     """Whether each manifest entry names the object holding its record: every
     1.2 manifest, and a 1.3 to 1.6 manifest that has a storage_layout."""
     version = manifest.get('schema_version')
-    return version == '1.2' or (version in ('1.3', '1.4', '1.5', '1.6') and 'storage_layout' in manifest)
+    return version == '1.2' or (version in ('1.3', '1.4', '1.5', '1.6', '2.0') and 'storage_layout' in manifest)
 
 
 # The event_id a hash-only stub stands in with, for the decision
@@ -9605,9 +10162,14 @@ def parse_chain_key(text):
 
 
 def record_chain_id(event):
-    """The proxy's internal chain name a record was sealed on, from its
+    """The chain a record was sealed on: a v2 record's attribution chain_id
+    (also on its inner view), else the proxy's internal chain name from its
     `source` (absent means `proxy`), or None for a source this verifier
     does not know."""
+    attribution = event.get('attribution')
+    if isinstance(attribution, dict):
+        chain_id = attribution.get('chain_id')
+        return chain_id if isinstance(chain_id, str) and chain_id else None
     return SOURCE_TO_CHAIN_ID.get(event.get('source') or 'proxy')
 
 
@@ -10037,8 +10599,17 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             file=sys.stderr,
         )
         sys.exit(EXIT_CANNOT_EVALUATE)
+    # A v2 chain (hash_version v2, manifest 2.0) starts at its own genesis and
+    # holds only v2 records whose claims are the chain's; a v1 chain holds none.
+    v2_chain = None
+    if hash_version == 'v2':
+        problem = manifest_chain_v2_error(manifest)
+        if problem:
+            print(f"ERROR: {problem}", file=sys.stderr)
+            sys.exit(EXIT_CANNOT_EVALUATE)
+        v2_chain = manifest['chain']
 
-    genesis = genesis_hash()
+    genesis = genesis_v2_hash(v2_chain['run_id'], v2_chain['chain_id']) if v2_chain else genesis_hash()
 
     # The hashes the next record's previous_hash may link to. After
     # a record that passed, exactly the hash it verified at. After a record
@@ -10165,9 +10736,23 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             next_link = {stub_hash}
             continue
 
-        stored_prev = event.get('previous_hash', '')
-        stored_hash = event.get('event_hash', '')
+        stored_prev = event.get('previous_hash', '') if isinstance(event, dict) else ''
+        stored_hash = event.get('event_hash', '') if isinstance(event, dict) else ''
         next_link = committed_hashes(entry, stored_hash)
+        if not isinstance(event, dict):
+            report(f"FAIL seq={seq}: the record is not a JSON object")
+            all_passed = False
+            continue
+        # The record format must be the chain's: a v2 chain holds only v2
+        # records, each carrying the chain's own claims; a v1 chain holds none.
+        format_problem = record_format_problem(event, v2_chain)
+        if format_problem:
+            report(f"FAIL seq={seq}: {format_problem}")
+            all_passed = False
+            continue
+        # The checks after the hash read a v2 record's inner record (with its
+        # attribution beside it); the hash covers the record as stored.
+        view = inner_record_view(event)
         # The wire kind rides along for the v1.22 snapshot check; an
         # unknown kind is held as None (not checked).
         raw_kind = event.get('event_kind')
@@ -10175,7 +10760,7 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                              SERDE_EVENT_KIND_TO_WIRE.get(raw_kind) if raw_kind is None or isinstance(raw_kind, str)
                              else None)
         if records_out is not None:
-            records_out[seq] = event
+            records_out[seq] = view
         if isinstance(event.get('decision_receipt'), dict):
             receipts[seq] = event['decision_receipt']
         # A stripped pack's record carries nothing the profile removes.
@@ -10202,6 +10787,7 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                    f"({type(exc).__name__}: {exc})")
             all_passed = False
             continue
+        event = view
 
         hash_ok = (recomputed == stored_hash)
         link_checked = bool(link_targets)
@@ -12896,6 +13482,16 @@ def verify_anchors(manifest, record_fetch, source, roots_for, record_times=None,
     if version == "1.0":
         print("ANCHORS: none (manifest 1.0 predates anchoring)")
         return PASSED
+    if version == MANIFEST_V2 and manifest.get("hash_version") == RECORD_V2_SCHEMA_VERSION:
+        # A v2 chain's heads are anchored through its run's registry roots
+        # (anchor v2), never one chain at a time.
+        if "anchoring" in manifest:
+            print("ERROR: a v2 chain pack carries no anchoring section: its chain is anchored through its run's "
+                  "registry roots", file=sys.stderr)
+            return CANNOT_EVALUATE
+        print("ANCHORS: a v2 chain is anchored through its run's registry roots; its system package carries "
+              "them and checks them")
+        return PASSED
     check = _AnchorCheck()
     anchoring = manifest.get("anchoring")
     try:
@@ -13511,10 +14107,15 @@ def required_coverage_status(manifest, require_through):
 # compared with nothing. A receipt no key checked is cannot evaluate (exit 2).
 # A missing record outside every such span fails as before.
 #
+# Evidence format v2 (0.25.0).
+# Records of format v2, chain heads of format v3, key attestations of version
+# 2 and manifest 2.0 chain and system packages (see the module docstring).
+# A system package writes no receipt: --receipt describes one chain.
+#
 # --receipt FILE writes what the run concluded as a content-free JSON
 # receipt (`meilynx.verification_receipt.v1`, RFC 8785 bytes).
 
-VERIFIER_VERSION = "0.24.0"
+VERIFIER_VERSION = "0.25.0"
 WITNESS_MANIFEST_FORMAT = "meilynx.witness_manifest.v1"
 WITNESS_MANIFEST_NAME = "witness-manifest.json"
 WITNESS_SIGNATURE_DOMAIN = WITNESS_MANIFEST_FORMAT.encode("ascii") + b"\x00"
@@ -14145,11 +14746,11 @@ def manifest_evidence_class_error(manifest):
     label = manifest.get("evidence_class")
     # A 1.5 (stripped) or 1.6 (retirements) pack carries the label when it
     # has one.
-    if version in ("1.5", "1.6") and "evidence_class" not in manifest:
+    if version in ("1.5", "1.6", "2.0") and "evidence_class" not in manifest:
         return None
-    if version not in ("1.4", "1.5", "1.6"):
+    if version not in ("1.4", "1.5", "1.6", "2.0"):
         if "evidence_class" in manifest:
-            return f"manifest {version} carries an evidence_class, which only 1.4 to 1.6 define"
+            return f"manifest {version} carries an evidence_class, which only 1.4 to 2.0 define"
         return None
     if label in EVIDENCE_CLASSES:
         return None
@@ -14229,12 +14830,12 @@ def manifest_retirements_error(manifest):
     exiting 2. A ledger is never ignored: one on an earlier version cannot be
     evaluated."""
     version = manifest.get("schema_version", "1.0")
-    if version != "1.6":
+    if version not in ("1.6", "2.0") or manifest.get("kind") == "system":
         if "retirements" in manifest:
-            return f"manifest {version} carries retirements, which only 1.6 defines"
+            return f"manifest {version} carries retirements, which only 1.6 defines (and 2.0, in a chain pack)"
         return None
     if not isinstance(manifest.get("retirements"), list):
-        return "manifest 1.6 carries no retirements ledger (a list, empty when nothing was retired)"
+        return f"manifest {version} carries no retirements ledger (a list, empty when nothing was retired)"
     return None
 
 
@@ -14256,7 +14857,7 @@ def retirement_ledger(manifest):
     RETIREMENT_LEDGER_FIELDS, a receipt sequence named twice or not after its
     span, overlapping spans, or a span that contains a retirement receipt (a
     retirement record is never retired)."""
-    if manifest.get("schema_version") != "1.6" or not isinstance(manifest.get("retirements"), list):
+    if manifest.get("schema_version") not in ("1.6", "2.0") or not isinstance(manifest.get("retirements"), list):
         return None, []
     problems, entries = [], []
     for i, entry in enumerate(manifest["retirements"]):
@@ -14851,9 +15452,10 @@ def content_lines(manifest):
     if not pack_is_stripped(manifest):
         return []
     lines = [
-        "CONTENT: stripped. This is a content-stripped pack: captured content and personal data were removed "
-        f"from every record ({', '.join(STRIPPED_FIELDS)}). Each record keeps every field its hash covers, so "
-        "the chain is verified from the sealed digests; the removed content itself cannot be shown."
+        "CONTENT: stripped. This is a content-stripped pack: captured content, personal data and free text were "
+        f"removed from every record ({', '.join(STRIPPED_FIELDS)}). Each record keeps every field its hash covers, "
+        "so the chain is verified from the sealed digests; the removed content itself, the findings and the "
+        "provenance labels cannot be shown."
     ]
     stubs = manifest_stubs(manifest)
     if stubs:
@@ -14887,6 +15489,13 @@ def stripped_record_problems(event):
         if present and value is not None:
             problems.append(f"the manifest says content stripped, and the record carries {path}, a personal "
                             f"identifier the stripped profile withholds")
+    # A caller-set value sealed in the hash stays only inside its
+    # class; the generator ships a record with one outside it as a stub.
+    for path, cls in SEALED_SETTABLE_FIELDS:
+        present, value = _record_path(event, path)
+        if present and not sealed_class_admits(cls, value):
+            problems.append(f"the manifest says content stripped, and the record carries {path} outside its "
+                            f"class ({cls}), a caller-set value the stripped profile does not keep")
     return problems
 
 
@@ -15997,12 +16606,19 @@ def tool_calls_self_test():
 # hash covers the user's email, which ships as a hash-only stub; and a v1.1
 # record after it, which links to the stub. TEST-ONLY: synthetic values,
 # never a real chain. EXCHANGE_SELFTEST_HEAD_HASH pins the last record's
-# hash, so a change to any hash path these records cross fails here.
+# hash, so a change to any hash path these records cross fails here (it was
+# re-pinned when the request ids took the gateway's minted shape).
 _EXCHANGE_SELFTEST_TOOL_CALLS = [{'id': 'toolu_1', 'name': 'Read', 'input': {'file_path': '/work/calc.py'}}]
 _EXCHANGE_SELFTEST_ASSERTED = {'agent_name': 'billing-bot', 'on_behalf_of': 'subject-7f3a'}
 _EXCHANGE_SELFTEST_PREFIX = 'audit/chain_tnt_selftest_run_x/'
 _EXCHANGE_SELFTEST_STUB_SEQ = 3
-EXCHANGE_SELFTEST_HEAD_HASH = "f6335bab3e50d9ee957ddaad940e51623046fd44e1b1d56a476975eb4c18205a"
+EXCHANGE_SELFTEST_HEAD_HASH = "7443b960277cd72971582d0db6f9834703db508ffbe68e7dde7ce0ad17d23c89"
+
+
+def _exchange_selftest_request_id(n):
+    """A gateway-minted request id shape (32 hex digits): a stripped pack keeps a
+    request id only inside its closed class."""
+    return f'5e1f7e57{n:024x}'
 
 
 def _exchange_selftest_chain():
@@ -16013,11 +16629,11 @@ def _exchange_selftest_chain():
     llm = dict(model_requested='gpt-4.1-mini', action='allow', input_tokens=11, output_tokens=7,
                estimated_cost_usd=0.000123, findings=[])
     records = [
-        dict(llm, schema_version='v1.1', timestamp_utc='2026-10-01T00:00:00Z', event_id='evt-x0', request_id='req-x0',
+        dict(llm, schema_version='v1.1', timestamp_utc='2026-10-01T00:00:00Z', event_id='evt-x0', request_id=_exchange_selftest_request_id(0),
              messages=rec['messages'], response_text=rec['response_text'],
              raw_request={'messages': rec['messages']}, raw_response={'id': 'resp-1'},
              end_user_id='user-4411', customer_id='acme-bank', tags_json='{"team":"risk"}'),
-        dict(llm, schema_version='v1.11', timestamp_utc='2026-10-01T00:00:01Z', event_id='evt-x1', request_id='req-x1',
+        dict(llm, schema_version='v1.11', timestamp_utc='2026-10-01T00:00:01Z', event_id='evt-x1', request_id=_exchange_selftest_request_id(1),
              messages=rec['messages'], response_text=rec['response_text'], findings=rec['findings'],
              tool_calls=_EXCHANGE_SELFTEST_TOOL_CALLS, raw_request=None, raw_response=None,
              content=dict(capture_policy='full',
@@ -16026,20 +16642,20 @@ def _exchange_selftest_chain():
                           stored_response_sha256=V1_10_DIGEST_FIXTURE_RESPONSE,
                           findings_sha256_jcs=V1_10_DIGEST_FIXTURE_FINDINGS,
                           tool_calls_sha256_jcs=tool_digest, stored_tool_calls_sha256_jcs=tool_digest)),
-        dict(llm, schema_version='v1.12', timestamp_utc='2026-10-01T00:00:02Z', event_id='evt-x2', request_id='req-x2',
+        dict(llm, schema_version='v1.12', timestamp_utc='2026-10-01T00:00:02Z', event_id='evt-x2', request_id=_exchange_selftest_request_id(2),
              messages=[], response_text=None, raw_request=None, raw_response=None,
              identity=dict(agent_id='agt_selftest', tier='t1', credential_kind='agent_key',
                            credential_kid='a7f3k2m9p4q8r1s6',
                            asserted_digest=asserted_claims_digest(_EXCHANGE_SELFTEST_ASSERTED),
                            asserted=dict(_EXCHANGE_SELFTEST_ASSERTED))),
         dict(schema_version='v1.2', event_kind='auth_session_started', timestamp_utc='2026-10-01T00:00:03Z',
-             event_id='evt-x3', request_id='req-x3', model_requested='', action='allow', input_tokens=0,
+             event_id='evt-x3', request_id=_exchange_selftest_request_id(3), model_requested='', action='allow', input_tokens=0,
              output_tokens=0, estimated_cost_usd=None, findings=[], messages=[], response_text=None,
              raw_request=None, raw_response=None, end_user_id='usr-01',
              auth_session=dict(user_email='ana.lima@bank.example', user_id='usr-01', project_id='proj-01',
                                proxy_id='pxy_01', session_expires_at=1790812800,
                                identity_provenance='meilynx-cp-handoff', jti='jti-01', signing_key_fingerprint='ab12')),
-        dict(llm, schema_version='v1.1', timestamp_utc='2026-10-01T00:00:04Z', event_id='evt-x4', request_id='req-x4',
+        dict(llm, schema_version='v1.1', timestamp_utc='2026-10-01T00:00:04Z', event_id='evt-x4', request_id=_exchange_selftest_request_id(4),
              messages=[{'role': 'user', 'content': 'after the session'}], response_text='ok'),
     ]
     prev = genesis_hash()
@@ -16179,19 +16795,23 @@ def content_carry_forward_self_test():
               f'or tool call fails, no content block is not checked',
               f'intact {intact} {intact_lines}, caught {caught}, bare {check_llm_content(bare)}')
 
-    # 35c — a content-stripped axis is not re-derived on any of the three, and
-    # the kept findings axis is still checked.
+    # 35c — a content-stripped axis is not re-derived on any of the three.
+    # The findings are stripped too (a custom validator's message is
+    # author text), so their axis is not re-derived either; a stripped record
+    # that still carries findings is refused by stripped_record_problems.
     stripped = frozenset(STRIPPED_FIELDS)
     verdicts = {}
     for version in ('v1.12', 'v1.16', 'v1.18'):
         record = sealed('v1.16')
         record['schema_version'] = version
-        for field in ('messages', 'response_text', 'tool_calls'):
+        for field in ('messages', 'response_text', 'tool_calls', 'findings'):
             record.pop(field, None)
         edited_findings = dict(record, findings=[{'validator': 'added-after-sealing'}])
-        verdicts[version] = (check_llm_content(record, stripped), len(check_llm_content(edited_findings, stripped)))
-    check('35c', len(set(map(repr, verdicts.values()))) == 1 and verdicts['v1.12'] == ([], 1),
-          'a content-stripped axis reads the same on v1.12, v1.16 and v1.18; the findings axis is still checked',
+        verdicts[version] = (check_llm_content(record, stripped), len(check_llm_content(edited_findings, stripped)),
+                             any('carries findings' in p for p in stripped_record_problems(edited_findings)))
+    check('35c', len(set(map(repr, verdicts.values()))) == 1 and verdicts['v1.12'] == ([], 0, True),
+          'a content-stripped axis reads the same on v1.12, v1.16 and v1.18; a stripped record that still '
+          'carries findings is refused by the stripped profile, not read',
           f'{verdicts}')
 
     # 35d — a v1.18 MCP record carrying a content block is refused (the MCP
@@ -16267,7 +16887,8 @@ def exchange_self_test():
     digests and links through a hash-only stub without recomputing it; the
     same records read as a full pack fail; a stripped record that still
     carries a removed field or a withheld personal identifier cannot be
-    evaluated; the findings a stripped record keeps are still checked; a stub
+    evaluated, nor one that keeps a finding, a reason, a caller label or
+    caller text outside its sealed class; a stub
     whose hashes break the link, that carries more than its coordinates, that
     stands for an unreadable record, or that the manifest does not list fails;
     receipt evidence and an anchor that name a stub are checked by its hash;
@@ -16376,12 +16997,60 @@ def exchange_self_test():
               f'a stripped record that keeps a removed field, or a stub that carries the withheld email, is refused '
               f'by name (got {named})')
 
-        edited = json.loads(json.dumps(shipped))
-        edited[1]['findings'][0]['severity'] = 'low'
-        write(edited)
-        passed, problems, _ = walk()
-        check('32f', not passed and not problems,
-              'findings a stripped record keeps are still checked against their sealed digest')
+        # 32f — the findings, the policy and routing reasons, the
+        # caller labels and the provenance list are stripped, and a caller-set
+        # value sealed in the hash stays only inside its class. A stripped
+        # record that keeps any of them is refused by name.
+        payload = 'Applicant 555-01-7788 Rowan Pike owes 8300'
+        refused = {}
+        for field, put in (
+                ('findings', lambda r: r.update(findings=records[1]['findings'])),
+                ('policy_reason', lambda r: r.update(policy_reason=f'blocked because {payload}')),
+                ('route_reason', lambda r: r.update(route_reason=payload)),
+                ('workflow', lambda r: r.update(workflow=payload)),
+                ('feature', lambda r: r.update(feature=payload)),
+                ('trace_id', lambda r: r.update(trace_id=payload)),
+                ('mcp_event.finding_summary', lambda r: r.update(mcp_event={'finding_summary': payload})),
+                ('content.provenance', lambda r: r['content'].update(provenance={'entries': [{'label': payload}]})),
+                ('request_id', lambda r: r.update(request_id=payload)),
+                ('mcp_event.jsonrpc_id', lambda r: r.update(mcp_event={'jsonrpc_id': payload}))):
+            edited = json.loads(json.dumps(shipped))
+            put(edited[1])
+            write(edited)
+            _, problems, _ = walk()
+            refused[field] = any(seq == 1 and f'record carries {field}' in p for seq, p in problems)
+        write(shipped)
+        if not all(refused.values()):
+            print(f"  {refused!r}", file=sys.stderr)
+        check('32f', all(refused.values()),
+              'a stripped record that keeps a finding, a policy or routing reason, a caller label, an MCP finding '
+              'summary, the provenance list, or caller text in its sealed request id or JSON-RPC id is refused by '
+              'name (exit 2)')
+
+        # 32j — the classes a sealed caller-settable value may stay inside
+        # (exchange::SealedClass::admits, mirrored).
+        uuid = '5f0c7a52-3c1e-4b8e-9f27-0d6a1c2b3e4f'
+        admitted = [('opaque_id', v) for v in (None, '', uuid, uuid.upper(), f'probe-{uuid}', f'control-probe-{uuid}',
+                                               'pr_' + 'ab' * 16, 'ab' * 8, 'f' * 64)]
+        admitted += [('traceparent', '00-' + '4b' * 16 + '-' + '00f0' * 4 + '-01'), ('rule_reference', 'allow'),
+                     ('rule_reference', 'blocked_by_pii_rule:pii.ssn-v2'), ('rule_reference', 'rbac_deny:_r1'),
+                     ('gateway_record_type', 'connector_state'), ('none', None), ('none', '')]
+        refused_values = [('opaque_id', v) for v in ('req-1', 'ab' * 7 + 'a', 'f' * 65, f'probe-{uuid}x',
+                                                     'pr_' + 'ab' * 15, payload, 7, '4111111111111111',
+                                                     '4111111111111111' + '0' * 16)]
+        refused_values += [('traceparent', '00-' + '4B' * 16 + '-' + '00f0' * 4 + '-01'), ('traceparent', payload),
+                           ('rule_reference', 'blocked_by_pii_rule'), ('rule_reference', 'blocked_by_pii_rule:'),
+                           ('rule_reference', 'blocked_by_pii_rule:.x'), ('rule_reference', 'unknown_family:x'),
+                           ('rule_reference', 'blocked_by_rule:' + 'a' * (RULE_ID_MAX_LEN + 1)),
+                           ('rule_reference', f'blocked_by_rule:{payload}'),
+                           ('gateway_record_type', 'vendor_attestation'), ('none', 'billing-bot'), ('none', payload)]
+        wrong = ([c for c in admitted if not sealed_class_admits(*c)]
+                 + [c for c in refused_values if sealed_class_admits(*c)])
+        if wrong:
+            print(f"  misread {wrong!r}", file=sys.stderr)
+        check('32j', not wrong,
+              'a sealed caller-set value stays only inside its class: gateway-minted ids, a lowercase traceparent, '
+              'the upload allowlist\'s rule references and the gateway\'s own record type')
 
         broken = {}
         for label, change in (('hash', lambda s: s.update(event_hash='0' * 64)),
@@ -16564,7 +17233,7 @@ def conditions_self_test():
     counts the window's records sealed under the compiled set, names each gap
     and exception by its coordinates, and keeps an unsealed policy_version
     apart; the same verdict holds on the records stripped for an Exchange
-    pack; a pack without the acceptance cannot evaluate it (exit 2) and still
+    pack, less the exceptions only a removed finding named; a pack without the acceptance cannot evaluate it (exit 2) and still
     names the instances it holds; an acceptance supplied outside the pack is
     recomputed and a rewritten one fails; another set's digest is not
     accepted; and the command line prints the verdict line and combines its
@@ -16618,11 +17287,19 @@ def conditions_self_test():
                 out[head].pop(rest, None)
         return out
 
+    # A stripped pack removes the findings (a validator's message
+    # is author text), so the exception seq 3's finding names is not in it;
+    # everything the hash or the evaluation trace carries reads the same.
     stripped = {seq: strip(r) for seq, r in by_seq.items()}
+    expected_stripped = expected.replace('; 1 exceptions;', '; 0 exceptions;')
     lines = []
     status = conditions_verdict(CONDITIONS_SELFTEST_SET, {}, stripped, cp_records, report=lines.append)
-    check('33c', status == PASSED and lines[-1] == expected and 'messages' not in stripped[0],
-          'the same verdict on the records of a content-stripped pack')
+    check('33c', status == PASSED and expected_stripped != expected and lines[-1] == expected_stripped
+          and 'messages' not in stripped[0] and 'findings' not in stripped[3]
+          and sum(l.startswith('GAP seq=1 ') for l in lines) == 1
+          and not any(l.startswith('EXCEPTION ') for l in lines),
+          'the same verdict on the records of a content-stripped pack, less the exception only a removed finding '
+          'named')
 
     lines = []
     status = conditions_verdict(CONDITIONS_SELFTEST_SET, {}, by_seq, {}, report=lines.append)
@@ -16640,7 +17317,7 @@ def conditions_self_test():
     lines = []
     supplied_status = conditions_verdict(CONDITIONS_SELFTEST_SET, {}, stripped, {},
                                          supplied=(cp_loaded[1], 'acceptance.json'), report=lines.append)
-    supplied_ok = supplied_status == PASSED and lines[-1] == expected and any(
+    supplied_ok = supplied_status == PASSED and lines[-1] == expected_stripped and any(
         'supplied outside this pack' in l for l in lines)
     rewritten = json.loads(cp_texts[1])
     rewritten['payload']['compiled_mcp_sha256'] = _CONDITIONS_SELFTEST_OLD_MCP
@@ -18291,9 +18968,11 @@ def anchor_self_test():
     errors = (manifest_schema_version_error({"schema_version": "1.1"}),
               manifest_schema_version_error({}),
               manifest_schema_version_error({"schema_version": "1.2"}),
+              manifest_schema_version_error({"schema_version": "3.0"}),
               manifest_schema_version_error({"schema_version": "2.0"}))
-    check("25u", errors[0] is None and errors[1] is None and errors[2] is None and errors[3] is not None,
-          "manifest schema_version 1.0 / 1.1 / 1.2 / absent is understood; anything else is refused (exit 2)",
+    check("25u", errors[0] is None and errors[1] is None and errors[2] is None and errors[3] is not None
+          and errors[4] is None,
+          "manifest schema_version 1.0 to 1.6, 2.0 and absent are understood; anything else is refused (exit 2)",
           repr(errors))
     check("25v", "chain-anchors-v1" in VERIFIER_CAPABILITIES,
           "VERIFIER_CAPABILITIES advertises chain-anchors-v1")
@@ -18469,8 +19148,11 @@ def verify_attestation(envelope, pins):
     if len(raw) != 64 or not ecdsa_verify(P256, pin[0], digest.digest(), int.from_bytes(raw[:32], 'big'),
                                           int.from_bytes(raw[32:], 'big')):
         return None, f'the attestation signature does not verify under the project key you pinned ({pin[1]})'
+    if statement.get('format_version') == ATTESTATION_V2_FORMAT_VERSION:
+        return attestation_v2_parts(statement, pin[1])
     if statement.get('format_version') != ATTESTATION_FORMAT_VERSION:
-        return None, f"format_version {statement.get('format_version')!r} is not {ATTESTATION_FORMAT_VERSION!r}"
+        return None, (f"format_version {statement.get('format_version')!r} is not {ATTESTATION_FORMAT_VERSION!r} or "
+                      f"{ATTESTATION_V2_FORMAT_VERSION!r}")
     key = ed25519_jwk_key(statement.get('public_key_jwk'))
     if key is None:
         return None, 'public_key_jwk is not an Ed25519 OKP JWK'
@@ -18493,10 +19175,68 @@ def verify_attestation(envelope, pins):
     for field in ('org_id', 'project_id', 'proxy_id', 'not_before', 'issued_at'):
         if not isinstance(statement.get(field), str) or not statement[field]:
             return None, f'{field} is missing'
+    # A version-1 attestation names its project, which is its scope.
     return {'statement': statement, 'key': key, 'fingerprint': statement['fingerprint'],
             'key_seq': statement['key_seq'], 'reason': reason, 'supersedes': supersedes,
             'first_sequences': first or {}, 'org_id': statement['org_id'], 'project_id': statement['project_id'],
+            'scope_id': statement['project_id'], 'cell_id': None, 'sealer_id': None,
             'proxy_id': statement['proxy_id'], 'issued_at': statement['issued_at'], 'key_id': pin[1]}, None
+
+
+ATTESTATION_V2_FORMAT_VERSION = 'gateway_evidence_key_attestation.v2'
+ATTESTATION_V2_FIELDS = ('org_id', 'cell_id', 'environment', 'sealer_kind', 'sealer_id', 'proxy_id', 'public_key_jwk',
+                         'fingerprint', 'key_seq', 'not_before', 'supersedes', 'reason', 'coverage_commitment',
+                         'issued_at', 'format_version')
+ATTESTATION_COVERAGE_CONSTRUCTION = 'meilynx.attestation.coverage.v1'
+ATTESTATION_COVERAGE_DEPTH = 16
+
+
+def attestation_v2_parts(statement, key_id):
+    """A version-2 attestation (per cell; it names no scope and no chain),
+    already verified under the pinned key `key_id`: (attestation, None) or
+    (None, problem). An acknowledged_loss attestation commits to the runs'
+    roots (coverage_commitment) instead of naming first sequences; a chain
+    pack credits none of the new key's records below them, and a system
+    package credits them from its runs' coverage proofs."""
+    unknown = sorted(set(statement) - set(ATTESTATION_V2_FIELDS))
+    if unknown:
+        return None, f'{unknown[0]} is not a member of a version-2 attestation'
+    key = ed25519_jwk_key(statement.get('public_key_jwk'))
+    if key is None:
+        return None, 'public_key_jwk is not an Ed25519 OKP JWK'
+    if statement.get('fingerprint') != chain_key_fingerprint(key):
+        return None, 'fingerprint is not the SHA-256 of the key public_key_jwk carries'
+    if not (_is_count(statement.get('key_seq')) and statement['key_seq'] >= 1):
+        return None, 'key_seq is not an integer of 1 or more'
+    reason = statement.get('reason')
+    if reason not in ATTESTATION_REASONS:
+        return None, f"reason {reason!r} is not one of {', '.join(ATTESTATION_REASONS)}"
+    supersedes = statement.get('supersedes')
+    if not (supersedes is None or _is_fingerprint(supersedes)):
+        return None, 'supersedes is neither null nor a key fingerprint'
+    for field in ('org_id', 'cell_id', 'environment', 'sealer_id', 'not_before', 'issued_at'):
+        if not isinstance(statement.get(field), str) or not statement[field]:
+            return None, f'{field} is missing'
+    if statement.get('sealer_kind') not in V2_SEALER_KINDS:
+        return None, f"sealer_kind {statement.get('sealer_kind')!r} is not one of {', '.join(V2_SEALER_KINDS)}"
+    if 'proxy_id' in statement and (not isinstance(statement['proxy_id'], str) or not statement['proxy_id']):
+        return None, 'proxy_id is not a non-empty string'
+    commitment = statement.get('coverage_commitment')
+    if commitment is not None:
+        if not (isinstance(commitment, dict) and set(commitment) == {'construction', 'depth', 'root'}
+                and commitment['construction'] == ATTESTATION_COVERAGE_CONSTRUCTION
+                and commitment['depth'] == ATTESTATION_COVERAGE_DEPTH
+                and isinstance(commitment['root'], str) and _EVENT_HASH_RE.fullmatch(commitment['root'])):
+            return None, (f'coverage_commitment is not {{construction {ATTESTATION_COVERAGE_CONSTRUCTION}, depth '
+                          f'{ATTESTATION_COVERAGE_DEPTH}, root}}')
+    if reason == 'acknowledged_loss' and commitment is None:
+        return None, 'an acknowledged_loss attestation carries no coverage_commitment'
+    return {'statement': statement, 'key': key, 'fingerprint': statement['fingerprint'],
+            'key_seq': statement['key_seq'], 'reason': reason, 'supersedes': supersedes,
+            'first_sequences': {}, 'org_id': statement['org_id'], 'project_id': None, 'scope_id': None,
+            'cell_id': statement['cell_id'], 'sealer_id': statement['sealer_id'],
+            'proxy_id': statement.get('proxy_id') or statement['sealer_id'], 'issued_at': statement['issued_at'],
+            'key_id': key_id}, None
 
 
 class EvidenceKeys:
@@ -18571,12 +19311,13 @@ class EvidenceKeys:
                 f"key_seq {key_seq}), {PINNED_NOT_CERTIFIED}")
 
 
-def load_evidence_keys(pack_dir, pins, gateway_keys, report=print):
-    """Read evidence-keys/ beside the manifest and check every attestation
-    under the pinned project keys. Failures land in `failures`, judged by
-    evaluate_gateway_evidence after the walk."""
+def load_evidence_keys(pack_dir, pins, gateway_keys, report=print, keys_dir=None):
+    """Read evidence-keys/ beside the manifest (or `keys_dir`, the system
+    package's own, for a chain pack that carries none) and check every
+    attestation under the pinned keys. Failures land in `failures`, judged
+    by evaluate_gateway_evidence after the walk."""
     keys = EvidenceKeys(pins, gateway_keys)
-    base = Path(pack_dir) / EVIDENCE_KEYS_DIR
+    base = Path(keys_dir) if keys_dir is not None else Path(pack_dir) / EVIDENCE_KEYS_DIR
     envelopes, rotations = None, []
     for name in (ATTESTATIONS_FILE, ROTATIONS_FILE):
         path = base / name
@@ -18609,10 +19350,13 @@ def load_evidence_keys(pack_dir, pins, gateway_keys, report=print):
             keys.failures.append(f'FAIL attestation {n} in {EVIDENCE_KEYS_DIR}/{ATTESTATIONS_FILE}: {problem}')
             continue
         keys.attestations.append(attestation)
-    projects = sorted({(a['org_id'], a['project_id']) for a in keys.attestations})
-    if len(projects) > 1:
-        keys.failures.append(f'FAIL evidence keys: the attestations name more than one organization or project '
-                             f'({projects})')
+    # One organization and one scope per package. A version-1 attestation's
+    # project is its scope; a version-2 attestation is per cell and names none.
+    orgs = sorted({a['org_id'] for a in keys.attestations})
+    scopes = sorted({a['scope_id'] for a in keys.attestations if a['scope_id'] is not None})
+    if len(orgs) > 1 or len(scopes) > 1:
+        keys.failures.append(f'FAIL evidence keys: the attestations name more than one organization or scope '
+                             f'(organizations {orgs}, scopes {scopes})')
     for a in keys.attestations:
         entry = keys.table.setdefault(a['fingerprint'], {'key': a['key'], 'key_seq': a['key_seq'], 'reasons': set(),
                                                          'proxy_ids': [], 'ack': [], 'supersedes': []})
@@ -18717,21 +19461,65 @@ def load_head_signatures(records_dir):
     return out
 
 
+CHAIN_HEAD_V3_FORMAT = 'meilynx.evidence.chain_head.v3'
+CHAIN_HEAD_V3_REQUIRED = ('environment', 'sealer_kind', 'sealer_id', 'run_id', 'chain_id', 'registry_key',
+                          'hash_version', 'signed_at')
+CHAIN_HEAD_V3_OPTIONAL = ('org_id', 'cell_id', 'proxy_id') + V2_OPTIONAL_CLAIMS
+CHAIN_HEAD_V3_COUNTS = ('first_sequence', 'head_sequence', 'head_event_hash', 'key_fingerprint', 'key_seq', 'format')
+
+
+def chain_head_message(statement):
+    """The bytes a chain head signature covers: format || 0x00 || JCS."""
+    return statement['format'].encode('ascii') + b'\x00' + jcs_dumps(statement).encode('utf-8')
+
+
+def head_scope_id(statement):
+    """The scope a signed head names: a v3 head's scope_id, a v1 head's
+    project (its scope), or None."""
+    return statement.get('scope_id' if statement.get('format') == CHAIN_HEAD_V3_FORMAT else 'project_id')
+
+
+def chain_head_v3_problem(st):
+    """None when a v3 head's members are well formed, else the problem."""
+    unknown = sorted(set(st) - set(CHAIN_HEAD_V3_REQUIRED) - set(CHAIN_HEAD_V3_OPTIONAL) - set(CHAIN_HEAD_V3_COUNTS))
+    if unknown:
+        return f'{unknown[0]} is not a member of a v3 chain head'
+    for field in CHAIN_HEAD_V3_REQUIRED:
+        if not isinstance(st.get(field), str) or not st[field]:
+            return f'{field} is missing'
+    for field in CHAIN_HEAD_V3_OPTIONAL:
+        if field in st and (not isinstance(st[field], str) or not st[field]):
+            return f'{field} is not a non-empty string'
+    if st['hash_version'] != RECORD_V2_SCHEMA_VERSION:
+        return f"a v3 head names hash_version {st['hash_version']!r}, not {RECORD_V2_SCHEMA_VERSION!r}"
+    problem = v2_chain_id_problem(st['chain_id'])
+    if problem:
+        return f"chain_id {st['chain_id']!r} {problem}"
+    if st['registry_key'] != v2_registry_key(st['chain_id']):
+        return f"registry_key {st['registry_key']!r} is not the key of chain {st['chain_id']}"
+    return None
+
+
 def chain_head_parts(doc, name):
     """(statement, signature bytes, None), or (None, None, problem)."""
     if not isinstance(doc, dict) or not isinstance(doc.get('statement'), dict):
         return None, None, 'carries no statement object'
     st = doc['statement']
-    if st.get('format') != CHAIN_HEAD_FORMAT:
-        return None, None, f"format {st.get('format')!r} is not {CHAIN_HEAD_FORMAT!r}"
-    for field in ('proxy_id', 'chain_id', 'hash_version', 'signed_at'):
-        if not isinstance(st.get(field), str) or not st[field]:
-            return None, None, f'{field} is missing'
-    # A gateway with no attestation (air-gapped) names no organization or
-    # project; the reader then pins its key (--gateway-key).
-    for field in ('org_id', 'project_id'):
-        if field in st and (not isinstance(st[field], str) or not st[field]):
-            return None, None, f'{field} is not a non-empty string'
+    if st.get('format') == CHAIN_HEAD_V3_FORMAT:
+        problem = chain_head_v3_problem(st)
+        if problem:
+            return None, None, problem
+    elif st.get('format') != CHAIN_HEAD_FORMAT:
+        return None, None, f"format {st.get('format')!r} is not {CHAIN_HEAD_FORMAT!r} or {CHAIN_HEAD_V3_FORMAT!r}"
+    else:
+        for field in ('proxy_id', 'chain_id', 'hash_version', 'signed_at'):
+            if not isinstance(st.get(field), str) or not st[field]:
+                return None, None, f'{field} is missing'
+        # A gateway with no attestation (air-gapped) names no organization or
+        # project; the reader then pins its key (--gateway-key).
+        for field in ('org_id', 'project_id'):
+            if field in st and (not isinstance(st[field], str) or not st[field]):
+                return None, None, f'{field} is not a non-empty string'
     if not (_is_count(st.get('first_sequence')) and _is_count(st.get('head_sequence'))
             and st['first_sequence'] <= st['head_sequence']):
         return None, None, 'first_sequence and head_sequence are not sequences with first <= head'
@@ -18773,12 +19561,24 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
     hi = manifest.get('to_sequence') if _is_count(manifest.get('to_sequence')) else (seqs[-1] if seqs else None)
     to_head = claim_scope(manifest) == CLAIM_CHAIN_TO_HEAD
 
+    # One organization and one scope per package: the manifest's must be the
+    # attestations' (a version-1 project is the scope), and a v2 chain's cell
+    # and sealer must be ones a version-2 attestation names.
+    manifest_scope = manifest_scope_id(manifest)
+    attested_scopes = sorted({a['scope_id'] for a in keys.attestations if a['scope_id'] is not None})
     if attested and keys.attestations:
-        for field in ('org_id', 'project_id'):
-            named = sorted({a[field] for a in keys.attestations})
-            if isinstance(manifest.get(field), str) and manifest[field] not in named:
-                failures.append(f"FAIL evidence keys: the manifest names {field} {manifest[field]!r}; the "
-                                f"attestations name {', '.join(named)}")
+        named = sorted({a['org_id'] for a in keys.attestations})
+        if isinstance(manifest.get('org_id'), str) and manifest['org_id'] not in named:
+            failures.append(f"FAIL evidence keys: the manifest names org_id {manifest['org_id']!r}; the "
+                            f"attestations name {', '.join(named)}")
+        if manifest_scope is not None and attested_scopes and manifest_scope not in attested_scopes:
+            failures.append(f"FAIL evidence keys: the manifest names scope {manifest_scope!r}; the attestations name "
+                            f"{', '.join(attested_scopes)}")
+        chain = manifest.get('chain') if manifest.get('hash_version') == 'v2' else None
+        cells = {(a['cell_id'], a['sealer_id']) for a in keys.attestations if a['cell_id'] is not None}
+        if isinstance(chain, dict) and cells and (chain.get('cell_id'), chain.get('sealer_id')) not in cells:
+            failures.append(f"FAIL evidence keys: the chain is sealed by {chain.get('sealer_id')!r} in cell "
+                            f"{chain.get('cell_id')!r}, which no version-2 attestation in this pack names")
 
     # Rotations, verified under the attested old key: (old, new) -> seal seq
     # (None for a statement only in rotations.json).
@@ -18974,17 +19774,21 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
             failures.append(f'FAIL signed head seq={head_seq}: {problem}')
             continue
         try:
-            message = CHAIN_HEAD_DOMAIN + jcs_dumps(statement).encode('utf-8')
+            message = chain_head_message(statement)
         except ValueError as exc:
             failures.append(f'FAIL signed head seq={head_seq}: the statement has no RFC 8785 form ({exc})')
             continue
         if not ed25519_verify(key, message, signature):
             failures.append(f'FAIL signed head seq={head_seq}: the signature does not verify under {fingerprint}')
             continue
-        if (attested and keys.attestations
-                and statement.get('project_id') not in {a['project_id'] for a in keys.attestations}):
-            failures.append(f"FAIL signed head seq={head_seq}: names project {statement.get('project_id')!r}, not "
-                            f"the attested project")
+        # The head's scope is the package's (a v1 head's project is its scope).
+        if attested and attested_scopes and head_scope_id(statement) not in attested_scopes:
+            failures.append(f"FAIL signed head seq={head_seq}: names scope {head_scope_id(statement)!r}, not the "
+                            f"attested scope")
+            continue
+        head_problem = chain_head_against_manifest(statement, manifest)
+        if head_problem:
+            failures.append(f'FAIL signed head seq={head_seq}: {head_problem}')
             continue
         if chain not in chains:
             notes.append(f'NOTICE signed head seq={head_seq}: names chain {chain}, which no record in this pack is on; '
@@ -19009,9 +19813,9 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
                             f"{statement['head_event_hash'][:16]}..., but the pack's record at seq={head_seq} has "
                             f"{str(record.get('event_hash'))[:16]}...; a head the gateway signed contradicts the pack")
             continue
-        if statement['hash_version'] != record.get('schema_version'):
+        if statement['hash_version'] != record_hash_version(record):
             failures.append(f"FAIL signed head seq={head_seq}: names hash_version {statement['hash_version']!r}, but "
-                            f"the record at seq={head_seq} is {record.get('schema_version')!r}")
+                            f"the record at seq={head_seq} is {record_hash_version(record)!r}")
             continue
         in_force = key_in_force(chain, head_seq)
         if in_force is not None and in_force != fingerprint:
@@ -21814,7 +22618,7 @@ def retention_policy_self_test():
           and code_forged == EXIT_FAIL and code_nokey == EXIT_CANNOT_EVALUATE
           and '--retention-policy needs --retention-policy-key' in out_nokey
           and code_rule == EXIT_CANNOT_EVALUATE and code_witness == EXIT_COVERAGE_NOT_ESTABLISHED
-          and 'retention-policy-v1' in VERIFIER_CAPABILITIES and VERIFIER_VERSION == '0.24.0',
+          and 'retention-policy-v1' in VERIFIER_CAPABILITIES,
           'the command line exits 0 with the policy checked or a revision not supplied and never says complete, 1 '
           'for a forged policy, 2 for a policy with no key or an unknown rule, and 4 for a witness file whose only '
           'head is retired; VERIFIER_CAPABILITIES advertises retention-policy-v1',
@@ -21893,6 +22697,1197 @@ def retention_policy_self_test():
           "is a contradiction, and one that matches or is not counted reads as retired",
           f'{contra.status} {agree.status} {unsigned_head.status} {code_contra} {contra_out.getvalue()} '
           f'{agree_out.getvalue()} {unsigned_out.getvalue()} {out_contra[-800:]}')
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# System packages: one AI system's evidence for a period, checked complete
+#
+# A manifest 2.0 of kind system names an organization, an AI system and a
+# period. Beside it:
+#   scopes/<name>/                 one chain pack each (manifest 2.0 of kind
+#                                  chain, records/, evidence-keys/ when it has
+#                                  its own), verified by the walk above
+#   registry/<sealer>/<run>/roots/<registry_seq:020>.json    signed roots
+#   registry/<sealer>/<run>/anchors/<registry_seq:020>.json  anchor v2
+#   registry/<sealer>/<run>/proofs/<registry_seq:020>.json   key proofs
+#   control-plane/system-manifests/, system-coverage/, bindings/
+#                                  statements the control plane signs with
+#                                  the cell's attestation key
+#   transitions/                   transition records the evidence key signs
+#   evidence-keys/attestations.json the version-2 attestations of the keys
+#                                  that sign the roots and transitions
+# The control plane's system manifest says which keys belong to the system,
+# its coverage statements say which runs held them, the runs' signed roots
+# fix one value per key through a VRF-placed sparse Merkle proof, and every
+# chain a value lists must be in the package, walked to its listed head.
+# Records past what an anchored root proves are reported as uncovered (exit
+# 5), never as a pass; a coverage statement the control plane could not
+# establish is reported as coverage not established (exit 4).
+# ---------------------------------------------------------------------------
+
+EXIT_UNCOVERED = 5
+SYSTEM_SCOPES_DIR = 'scopes'
+SYSTEM_REGISTRY_DIR = 'registry'
+SYSTEM_CONTROL_PLANE_DIR = 'control-plane'
+SYSTEM_TRANSITIONS_DIR = 'transitions'
+SYSTEM_MANIFEST_FORMAT = 'meilynx.evidence.system_manifest.v1'
+SYSTEM_COVERAGE_FORMAT = 'meilynx.evidence.system_coverage.v1'
+BINDING_FORMAT = 'meilynx.evidence.binding.v1'
+TRANSITION_FORMAT = 'meilynx.evidence.transition.v1'
+REGISTRY_ROOT_FORMAT = 'meilynx.evidence.registry_root.v1'
+ANCHOR_V2_FORMAT = 'meilynx.anchor.v2'
+REGISTRY_CONSTRUCTION = 'meilynx.registry.smt.v1'
+REGISTRY_VRF_SUITE = 'ECVRF-EDWARDS25519-SHA512-TAI'
+REGISTRY_LEAF_FORMAT = 'meilynx.registry.leaf.v1'
+REGISTRY_ALPHA_PREFIX = b'meilynx.registry.key.v1\x00'
+REGISTRY_POSITION_DOMAIN = b'meilynx.registry.pos.v1\x00'
+REGISTRY_VALUE_DOMAIN = b'meilynx.registry.value.v1\x00'
+REGISTRY_EMPTY = hashlib.sha256(b'meilynx.registry.empty.v1').digest()
+REGISTRY_DEPTH = 256
+BINDING_SIDE_DOMAIN = b'meilynx.binding.side.v1\x00'
+TRANSITION_ID_DOMAIN = b'meilynx.transition.v1\x00'
+COVERAGE_NOT_ESTABLISHED_REASONS = ('bucket_not_listable', 'run_without_checkable_root', 'absence_proof_missing')
+REGISTRY_ROOT_FIELDS = ('format', 'environment', 'sealer_kind', 'sealer_id', 'run_id', 'registry_seq', 'previous',
+                        'root', 'construction', 'vrf_suite', 'vrf_public_key', 'padded_total', 'final', 'anchored',
+                        'computed_at', 'key_fingerprint', 'key_seq')
+
+# ECVRF-EDWARDS25519-SHA512-TAI (RFC 9381), verification only: a registry
+# key's position in a root comes from the run's VRF output for the key.
+_VRF_SUITE = b'\x03'
+_VRF_C_LEN = 16
+_VRF_BAD_Y2 = 2707385501144840649318225287225658788936804267575313519463743609750303402022
+_VRF_BAD_KEYS = {i.to_bytes(32, 'little') for i in (0, 1, _VRF_BAD_Y2, _ED_P - _VRF_BAD_Y2, _ED_P - 1, _ED_P,
+                                                    _ED_P + 1)}
+
+
+def _ed_neg(P):
+    return ((-P[0]) % _ED_P, P[1], P[2], (-P[3]) % _ED_P)
+
+
+def _vrf_encode_to_curve(salt, alpha):
+    for ctr in range(256):
+        h = hashlib.sha512(_VRF_SUITE + b'\x01' + salt + alpha + bytes([ctr]) + b'\x00').digest()
+        point = _ed_decompress(h[:32])
+        if point is None:
+            continue
+        point = _ed_mul(8, point)
+        if _ed_equal(point, _ED_ZERO):
+            continue
+        return point
+    raise ValueError('ECVRF encode_to_curve found no point')
+
+
+def _vrf_challenge(*points):
+    data = _VRF_SUITE + b'\x02' + b''.join(_ed_compress(p) for p in points) + b'\x00'
+    return int.from_bytes(hashlib.sha512(data).digest()[:_VRF_C_LEN], 'little')
+
+
+def vrf_verify(public, alpha, proof):
+    """The 64-byte VRF output (beta) when `proof` verifies for `alpha` under
+    `public` (validate_key = TRUE), else None."""
+    y = _ed_decompress(public)
+    if y is None or len(proof) != 32 + _VRF_C_LEN + 32:
+        return None
+    if public[:31] + bytes([public[31] & 0x7F]) in _VRF_BAD_KEYS:
+        return None
+    gamma = _ed_decompress(proof[:32])
+    if gamma is None:
+        return None
+    c = int.from_bytes(proof[32:32 + _VRF_C_LEN], 'little')
+    s = int.from_bytes(proof[32 + _VRF_C_LEN:], 'little')
+    if s >= _ED_L:
+        return None
+    h = _vrf_encode_to_curve(public, alpha)
+    u = _ed_add(_ed_mul(s, _ED_G), _ed_neg(_ed_mul(c, y)))
+    v = _ed_add(_ed_mul(s, h), _ed_neg(_ed_mul(c, gamma)))
+    if _vrf_challenge(y, h, gamma, u, v) != c:
+        return None
+    return hashlib.sha512(_VRF_SUITE + b'\x03' + _ed_compress(_ed_mul(8, gamma)) + b'\x00').digest()
+
+
+def statement_sha256(statement):
+    """How one statement names another: hex SHA-256 of its RFC 8785 bytes."""
+    return sha256_jcs(statement)
+
+
+def _hex32(text):
+    if not (isinstance(text, str) and _EVENT_HASH_RE.fullmatch(text)):
+        return None
+    return bytes.fromhex(text)
+
+
+def _bit(k, i):
+    return (k[i // 8] >> (7 - i % 8)) & 1
+
+
+def registry_position(beta, registry_seq):
+    return hashlib.sha256(REGISTRY_POSITION_DOMAIN + struct.pack('<Q', registry_seq) + beta).digest()
+
+
+def registry_value_hash(value):
+    return hashlib.sha256(REGISTRY_VALUE_DOMAIN + jcs_dumps(value).encode('utf-8')).digest()
+
+
+def _registry_leaf(k, vh):
+    return hashlib.sha256(b'\x00' + k + vh).digest()
+
+
+def _registry_node(left, right):
+    return hashlib.sha256(b'\x01' + left + right).digest()
+
+
+def registry_path_problem(root, k, siblings, terminal):
+    """None when the path from `terminal` up `siblings` (root first) reaches
+    `root` for position `k`, else the reason. The leaf, empty and internal
+    hashes are domain-separated, so under a signed root a key has one proof."""
+    if len(siblings) > REGISTRY_DEPTH:
+        return 'too many siblings'
+    kind = terminal[0]
+    if kind == 'leaf':
+        h = _registry_leaf(k, terminal[2])
+    elif kind == 'empty':
+        h = REGISTRY_EMPTY
+    else:
+        k2 = terminal[1]
+        if k2 == k:
+            return 'an absence proof cannot end at the key\'s own leaf'
+        if any(_bit(k2, i) != _bit(k, i) for i in range(len(siblings))):
+            return 'the other leaf is not on the key\'s path'
+        h = _registry_leaf(k2, terminal[2])
+    if siblings and siblings[-1] == REGISTRY_EMPTY:
+        return 'a non-canonical proof: the deepest sibling is the empty hash'
+    for i in range(len(siblings) - 1, -1, -1):
+        h = _registry_node(siblings[i], h) if _bit(k, i) else _registry_node(h, siblings[i])
+    return None if h == root else 'the proof does not reach the signed root'
+
+
+def registry_proof_problem(root, vrf_public, registry_seq, proof):
+    """(value or None, None) when `proof` proves its key present (the value)
+    or absent (None) under `root`, the root of root statement `registry_seq`;
+    else (None, reason). Malformed input is refused with a reason."""
+    if not isinstance(proof, dict) or not isinstance(proof.get('key'), str):
+        return None, 'a proof is an object naming its key as a string'
+    if not isinstance(proof.get('terminal'), dict) or not isinstance(proof.get('siblings', []), list):
+        return None, 'a proof carries a terminal object and a list of siblings'
+    value = proof.get('value')
+    if value is not None and not isinstance(value, dict):
+        return None, 'a present key\'s value is an object'
+    if proof.get('registry_seq') != registry_seq or isinstance(proof.get('registry_seq'), bool):
+        return None, 'the proof is for another root'
+    pi = proof.get('vrf_proof')
+    if not (isinstance(pi, str) and len(pi) == 160 and all(c in '0123456789abcdef' for c in pi)):
+        return None, 'vrf_proof is not 80 bytes of lowercase hex'
+    beta = vrf_verify(vrf_public, REGISTRY_ALPHA_PREFIX + proof['key'].encode('utf-8'), bytes.fromhex(pi))
+    if beta is None:
+        return None, 'the VRF proof does not verify for this key under the run\'s VRF key'
+    k = registry_position(beta, registry_seq)
+    if proof.get('position') is not None and proof['position'] != k.hex():
+        return None, 'the stated position is not this root\'s position for the key'
+    siblings = [_hex32(x) for x in proof.get('siblings', [])]
+    if any(x is None for x in siblings):
+        return None, 'every sibling is 32 bytes of lowercase hex'
+    t = proof['terminal']
+    if t.get('kind') == 'leaf':
+        if value is None or value.get('key') != proof['key']:
+            return None, 'a present key\'s value must name the key'
+        try:
+            terminal = ('leaf', k, registry_value_hash(value))
+        except ValueError as exc:
+            return None, f'the value has no RFC 8785 form ({exc})'
+    elif t.get('kind') == 'empty':
+        if value is not None:
+            return None, 'an absence proof carries no value'
+        terminal = ('empty',)
+    elif t.get('kind') == 'other':
+        if value is not None:
+            return None, 'an absence proof carries no value'
+        k2, vh2 = _hex32(t.get('position')), _hex32(t.get('value_hash'))
+        if k2 is None or vh2 is None:
+            return None, 'a terminal leaf\'s position and value hash are 32 bytes each'
+        terminal = ('other', k2, vh2)
+    else:
+        return None, 'unknown terminal'
+    problem = registry_path_problem(root, k, siblings, terminal)
+    return (value if problem is None else None), problem
+
+
+def binding_side_commitment(salt_hex, subject):
+    """One side of a control-plane binding: a scope id or a route key under a
+    salt only that side's package opens."""
+    return hashlib.sha256(BINDING_SIDE_DOMAIN + bytes.fromhex(salt_hex) + _lp(subject)).hexdigest()
+
+
+def transition_id_of(binding_sha256, subject):
+    return hashlib.sha256(TRANSITION_ID_DOMAIN + bytes.fromhex(binding_sha256) + _lp(subject)).hexdigest()
+
+
+def _is_utc_second(text):
+    return isinstance(text, str) and _UTC_SECOND_RE.fullmatch(text) is not None
+
+
+def _interval(obj):
+    """(from, to) of an object whose from < to are UTC seconds, else None."""
+    if not isinstance(obj, dict) or not (_is_utc_second(obj.get('from')) and _is_utc_second(obj.get('to'))):
+        return None
+    return (obj['from'], obj['to']) if obj['from'] < obj['to'] else None
+
+
+def _uncovered(spans, lo, hi):
+    """The parts of [lo, hi) the half-open `spans` leave uncovered."""
+    gaps, cursor = [], lo
+    for a, b in sorted(spans):
+        if b <= cursor:
+            continue
+        if a > cursor:
+            gaps.append((cursor, min(a, hi)))
+        cursor = max(cursor, b)
+        if cursor >= hi:
+            break
+    if cursor < hi:
+        gaps.append((cursor, hi))
+    return [g for g in gaps if g[0] < g[1]]
+
+
+def is_system_package_manifest(path):
+    """True when the file at `path` is a manifest 2.0 of kind system (read
+    before the arguments are checked, which a system package needs fewer of)."""
+    try:
+        manifest = json.loads(Path(path).read_bytes())
+    except (OSError, ValueError):
+        return False
+    return (isinstance(manifest, dict) and manifest.get('schema_version') == MANIFEST_V2
+            and manifest.get('kind') == MANIFEST_KIND_SYSTEM)
+
+
+def system_package_manifest_error(manifest):
+    """None when a manifest 2.0 of kind system names its organization, AI
+    system and period, else the message to print before exiting 2."""
+    for field in ('org_id', 'ai_system_id'):
+        if not isinstance(manifest.get(field), str) or not manifest[field]:
+            return f'a system package manifest names its {field}'
+    if _interval(manifest.get('period')) is None:
+        return 'a system package manifest names its period as {from, to}, UTC seconds with from before to'
+    for field in ('hash_version', 'chain', 'events', 'retirements'):
+        if field in manifest:
+            return f'a system package manifest carries no {field}: its chain packs do'
+    return None
+
+
+def verify_p256_statement(envelope, pins, fmt):
+    """(statement, None) for a statement the control plane signed with a
+    cell's attestation key (ECDSA P-256 over SHA-256 of its RFC 8785 bytes,
+    64-byte r || s in standard base64, under the pinned key whose thumbprint
+    is key_id) and whose format_version is `fmt`; else (None, problem)."""
+    if not isinstance(envelope, dict) or not isinstance(envelope.get('statement'), dict):
+        return None, 'carries no statement object'
+    statement = envelope['statement']
+    try:
+        digest = hashlib.sha256(jcs_dumps(statement).encode('utf-8'))
+    except ValueError as exc:
+        return None, f'the statement has no RFC 8785 form ({exc})'
+    if 'sha256' in envelope and envelope['sha256'] != digest.hexdigest():
+        return None, 'sha256 is not the SHA-256 of the statement\'s RFC 8785 bytes'
+    pin = next((p for p in pins if p[1] == envelope.get('key_id')), None)
+    if pin is None:
+        return None, (f"signed by key {envelope.get('key_id')!r}, not an attestation key you pinned "
+                      f"({', '.join(p[1] for p in pins)})")
+    try:
+        raw = base64.b64decode(envelope.get('signature') or '', validate=True)
+    except (binascii.Error, ValueError, TypeError):
+        raw = b''
+    if len(raw) != 64 or not ecdsa_verify(P256, pin[0], digest.digest(), int.from_bytes(raw[:32], 'big'),
+                                          int.from_bytes(raw[32:], 'big')):
+        return None, f'the signature does not verify under the attestation key you pinned ({pin[1]})'
+    if statement.get('format_version') != fmt:
+        return None, f"format_version {statement.get('format_version')!r} is not {fmt!r}"
+    return statement, None
+
+
+class SystemPackage:
+    """The findings of one system package check, by verdict."""
+
+    def __init__(self, root, manifest):
+        self.root = Path(root)
+        self.manifest = manifest
+        self.org_id = manifest['org_id']
+        self.system_id = manifest['ai_system_id']
+        self.period = _interval(manifest['period'])
+        self.failures, self.cannot, self.not_established, self.uncovered, self.notes = [], [], [], [], []
+        self.unsigned = False
+
+    def fail(self, line):
+        self.failures.append(f'FAIL {line}')
+
+    def json_files(self, *parts):
+        directory = self.root.joinpath(*parts)
+        if not directory.is_dir():
+            return []
+        out = []
+        for path in sorted(directory.iterdir()):
+            if path.is_file() and path.suffix == '.json':
+                rel = path.relative_to(self.root).as_posix()
+                try:
+                    out.append((rel, json.loads(path.read_bytes())))
+                except ValueError as exc:
+                    self.fail(f'{rel} is not JSON ({exc})')
+        return out
+
+
+def _scope_pack_argv(args, records, manifest, keys_dir):
+    argv = [sys.executable, '-I', str(Path(__file__).resolve()), '--records', str(records), '--manifest',
+            str(manifest)]
+    for key in args.attestation_key:
+        argv += ['--attestation-key', key]
+    for key in args.gateway_key:
+        argv += ['--gateway-key', key]
+    for root in args.tsa_root:
+        argv += ['--tsa-root', root]
+    for flag in ('certificate_identity', 'certificate_oidc_issuer', 'trusted_root'):
+        if getattr(args, flag, None):
+            argv += ['--' + flag.replace('_', '-'), getattr(args, flag)]
+    if args.allow_unsigned:
+        argv.append('--allow-unsigned')
+    if keys_dir is not None:
+        argv += ['--evidence-keys', str(keys_dir)]
+    return argv
+
+
+def walk_scope_packs(pkg, args):
+    """Verify every chain pack under scopes/ with the walk above (a child
+    run of this verifier per pack), and return what the completeness rules
+    read of each: its chain, its walked sequences and its verdict."""
+    import subprocess
+    packs = []
+    directory = pkg.root / SYSTEM_SCOPES_DIR
+    names = sorted(p.name for p in directory.iterdir() if p.is_dir()) if directory.is_dir() else []
+    if not names:
+        pkg.fail(f'the package carries no chain pack under {SYSTEM_SCOPES_DIR}/')
+    shared_keys = pkg.root / EVIDENCE_KEYS_DIR
+    for name in names:
+        sub = directory / name
+        label = f'{SYSTEM_SCOPES_DIR}/{name}'
+        try:
+            sub_manifest = json.loads((sub / 'manifest.json').read_bytes())
+        except (OSError, ValueError) as exc:
+            pkg.fail(f'{label}: no readable manifest.json ({exc})')
+            continue
+        if not isinstance(sub_manifest, dict) or sub_manifest.get('schema_version') != MANIFEST_V2 \
+                or sub_manifest.get('kind') != MANIFEST_KIND_CHAIN:
+            pkg.fail(f'{label}: a scope pack is a chain pack (manifest {MANIFEST_V2} of kind {MANIFEST_KIND_CHAIN})')
+            continue
+        own_keys = sub / EVIDENCE_KEYS_DIR
+        keys_dir = None if own_keys.is_dir() or not shared_keys.is_dir() else shared_keys
+        result = subprocess.run(_scope_pack_argv(args, sub / 'records', sub / 'manifest.json', keys_dir),
+                                capture_output=True, text=True)
+        print(f'CHAIN PACK {label}:')
+        for line in (result.stdout + result.stderr).splitlines():
+            print(f'  {line}')
+        code = result.returncode
+        if code == EXIT_FAIL or code not in (EXIT_OK, EXIT_CANNOT_EVALUATE, EXIT_UNSIGNED,
+                                             EXIT_COVERAGE_NOT_ESTABLISHED):
+            pkg.fail(f'{label}: the chain pack does not verify (exit {code})')
+        elif code == EXIT_CANNOT_EVALUATE:
+            pkg.cannot.append(f'CANNOT EVALUATE {label}: the chain pack cannot be evaluated (exit 2)')
+        elif code == EXIT_COVERAGE_NOT_ESTABLISHED:
+            pkg.not_established.append(f'COVERAGE NOT ESTABLISHED {label}: the chain pack\'s own coverage is not '
+                                       f'established (exit 4)')
+        elif code == EXIT_UNSIGNED:
+            pkg.unsigned = True
+        seqs = sorted(e['sequence'] for e in sub_manifest.get('events', [])
+                      if isinstance(e, dict) and _is_count(e.get('sequence')))
+        chain = sub_manifest.get('chain') if isinstance(sub_manifest.get('chain'), dict) else {}
+        packs.append({'label': label, 'dir': sub, 'manifest': sub_manifest, 'chain': chain,
+                      'v2': sub_manifest.get('hash_version') == RECORD_V2_SCHEMA_VERSION, 'seqs': seqs,
+                      'passed': code in (EXIT_OK, EXIT_UNSIGNED, EXIT_COVERAGE_NOT_ESTABLISHED), 'hashes': {}})
+    return packs
+
+
+def _pack_event_hash(pack, seq):
+    """The event_hash of a walked pack's record at `seq`, or None."""
+    if seq not in pack['hashes']:
+        try:
+            record = json.loads(local_fetcher(pack['dir'] / 'records', report=lambda _line: None)(seq))
+            pack['hashes'][seq] = record.get('event_hash') if isinstance(record, dict) else None
+        except Exception:  # A record the pack lacks: the caller reports it.
+            pack['hashes'][seq] = None
+    return pack['hashes'][seq]
+
+
+def system_keys_of(statement):
+    """(keys, [(key, cell, from, to)], problem) of one system manifest: its
+    scopes, every route epoch, every endpoint epoch and every merged draft's
+    scope, each with the cells and intervals that served it."""
+    spans, keys = [], set()
+
+    def cells(owner, key):
+        listed = owner.get('cells')
+        if not isinstance(listed, list) or not listed:
+            return f'{key} names no cells'
+        for c in listed:
+            interval = _interval(c)
+            if interval is None or not isinstance(c.get('cell_id'), str):
+                return f'{key} names a cell without a cell_id and an interval'
+            spans.append((key, c['cell_id'], interval[0], interval[1]))
+        keys.add(key)
+        return None
+
+    for section in ('scopes', 'routes', 'endpoints', 'merged'):
+        if not isinstance(statement.get(section), list):
+            return None, None, f'{section} is not a list'
+    for s in statement['scopes'] + statement['merged']:
+        if not isinstance(s, dict) or not _v2_id(s.get('scope_id')):
+            return None, None, 'a scope or merged draft names no scope_id'
+        problem = cells(s, f"scope:{s['scope_id']}")
+        if problem:
+            return None, None, problem
+    for r in statement['routes']:
+        if not isinstance(r, dict) or not _v2_id(r.get('route_id')) or not isinstance(r.get('epochs'), list):
+            return None, None, 'a route names no route_id and epochs'
+        for e in r['epochs']:
+            if not isinstance(e, dict) or not _v2_epoch(e.get('epoch')):
+                return None, None, f"route {r['route_id']} names an epoch that is not decimal"
+            problem = cells(e, f"route:{r['route_id']}:{e['epoch']}")
+            if problem:
+                return None, None, problem
+    for p in statement['endpoints']:
+        if (not isinstance(p, dict) or not _v2_id(p.get('connection_id')) or not _v2_id(p.get('endpoint_id'))
+                or not isinstance(p.get('epochs'), list)):
+            return None, None, 'an endpoint names no connection_id, endpoint_id and epochs'
+        for e in p['epochs']:
+            if not isinstance(e, dict) or not _v2_epoch(e.get('epoch')):
+                return None, None, f"endpoint {p['endpoint_id']} names an epoch that is not decimal"
+            problem = cells(e, f"endpoint:{p['connection_id']}:{p['endpoint_id']}:{e['epoch']}")
+            if problem:
+                return None, None, problem
+    return keys, spans, None
+
+
+def check_control_plane(pkg, pins):
+    """Rules 1 and 2: the system manifests, their keys, bindings and coverage
+    statements. Returns (current manifests, coverage by sha, bindings by sha,
+    the system's keys), each manifest as {statement, sha, keys, spans}."""
+    def load(sub, fmt):
+        out = {}
+        for rel, envelope in pkg.json_files(SYSTEM_CONTROL_PLANE_DIR, sub):
+            statement, problem = verify_p256_statement(envelope, pins, fmt)
+            if problem:
+                pkg.fail(f'{rel}: {problem}')
+                continue
+            out[statement_sha256(statement)] = (rel, statement, envelope)
+        return out
+
+    manifests = load('system-manifests', SYSTEM_MANIFEST_FORMAT)
+    coverage = load('system-coverage', SYSTEM_COVERAGE_FORMAT)
+    bindings = load('bindings', BINDING_FORMAT)
+    mine = {}
+    for sha, (rel, st, _) in manifests.items():
+        if st.get('org_id') != pkg.org_id or st.get('ai_system_id') != pkg.system_id:
+            pkg.fail(f'{rel}: a system manifest of another system ({st.get("ai_system_id")!r}) is in the package')
+            continue
+        interval = _interval(st)
+        keys, spans, problem = system_keys_of(st)
+        if interval is None or problem:
+            pkg.fail(f'{rel}: the system manifest is malformed ({problem or "no from and to"})')
+            continue
+        mine[sha] = {'rel': rel, 'statement': st, 'sha': sha, 'keys': keys, 'spans': spans, 'period': interval}
+    superseded = {m['statement'].get('supersedes') for m in mine.values()} - {None}
+    for sha in sorted(superseded & set(mine)):
+        later = next(m for m in mine.values() if m['statement'].get('supersedes') == sha)
+        pkg.notes.append(f"SUPERSEDED: system manifest {sha[:16]}... for {mine[sha]['period'][0]} to "
+                         f"{mine[sha]['period'][1]} is corrected by {later['sha'][:16]}... (issued "
+                         f"{later['statement'].get('issued_at')}); the correction is the one checked")
+    for m in mine.values():
+        if m['statement'].get('supersedes') and m['statement']['supersedes'] not in mine:
+            pkg.notes.append(f"NOTICE: system manifest {m['sha'][:16]}... corrects {m['statement']['supersedes'][:16]}"
+                             f"..., which is not in the package")
+    current = sorted((m for sha, m in mine.items() if sha not in superseded), key=lambda m: m['period'])
+    lo, hi = pkg.period
+    for a, b in zip(current, current[1:]):
+        if b['period'][0] < a['period'][1]:
+            pkg.fail(f"system manifests {a['sha'][:16]}... and {b['sha'][:16]}... overlap; the control plane issues "
+                     f"one per period")
+    for g0, g1 in _uncovered([m['period'] for m in current], lo, hi):
+        pkg.fail(f'no system manifest covers {g0} to {g1} of the package period')
+    current = [m for m in current if m['period'][0] < hi and lo < m['period'][1]]
+
+    all_keys = set()
+    for m in current:
+        st = m['statement']
+        all_keys |= m['keys']
+        expected = statement_sha256(sorted(m['keys']))
+        if st.get('keys_sha256') != expected:
+            pkg.fail(f"{m['rel']}: keys_sha256 is not the SHA-256 of the manifest's sorted keys")
+        for key, cell, f, t in m['spans']:
+            if f < m['period'][0] or t > m['period'][1]:
+                pkg.fail(f"{m['rel']}: {key} in cell {cell} runs {f} to {t}, outside the manifest's period")
+        # Every binding the manifest lists is in the package.
+        listed = st.get('bindings') if isinstance(st.get('bindings'), list) else []
+        for sha in listed:
+            if sha not in bindings:
+                pkg.fail(f"{m['rel']}: lists binding {str(sha)[:16]}..., which is not in the package")
+        # The coverage statements it names tile every (key, cell, interval).
+        by_cell = {}
+        entries = st.get('coverage') if isinstance(st.get('coverage'), list) else []
+        m['coverage'] = []
+        for entry in entries:
+            interval = _interval(entry)
+            sha = entry.get('statement_sha256') if isinstance(entry, dict) else None
+            found = coverage.get(sha)
+            if interval is None or found is None:
+                pkg.fail(f"{m['rel']}: names coverage statement {str(sha)[:16]}..., which is not in the package")
+                continue
+            rel, cov, _ = found
+            for field, want in (('org_id', pkg.org_id), ('ai_system_id', pkg.system_id),
+                                ('cell_id', entry.get('cell_id')), ('from', interval[0]), ('to', interval[1]),
+                                ('keys_sha256', st.get('keys_sha256'))):
+                if cov.get(field) != want:
+                    pkg.fail(f"{rel}: names {field} {cov.get(field)!r}; the system manifest says {want!r}")
+                    break
+            else:
+                by_cell.setdefault(entry['cell_id'], []).append(interval)
+                m['coverage'].append((rel, cov, interval))
+        for key, cell, f, t in m['spans']:
+            for g0, g1 in _uncovered(by_cell.get(cell, []), f, t):
+                pkg.fail(f"{m['rel']}: no coverage statement covers {key} in cell {cell} from {g0} to {g1}")
+    return current, bindings, all_keys
+
+
+def check_bindings(pkg, current, bindings, transitions, system_keys):
+    """Rules 1 and 2 on the history linked to the system: every binding opens
+    to the subjects it names, every binding whose links_from reaches into a
+    manifest's period is listed by that manifest, and the keys a binding or
+    a transition links to the system are the manifest's."""
+    scopes = {k.split(':', 1)[1] for k in system_keys if k.startswith('scope:')}
+    for sha, (rel, st, envelope) in sorted(bindings.items()):
+        if st.get('org_id') != pkg.org_id:
+            pkg.fail(f"{rel}: a binding of organization {st.get('org_id')!r}")
+            continue
+        openings = envelope.get('openings') if isinstance(envelope.get('openings'), dict) else {}
+        opened = {}
+        for side, opening in sorted(openings.items()):
+            commitment = st.get(side, {}).get('commitment') if isinstance(st.get(side), dict) else None
+            if (side not in ('from', 'to') or not isinstance(opening, dict) or _hex32(opening.get('salt')) is None
+                    or not isinstance(opening.get('subject'), str)
+                    or binding_side_commitment(opening['salt'], opening['subject']) != commitment):
+                pkg.fail(f'{rel}: the opening of its {side} side does not open the binding\'s commitment')
+                continue
+            opened[side] = opening['subject']
+        if st.get('kind') not in ('bind', 'merge'):
+            continue
+        # A bind or a merge attributes the other side's history to the
+        # joining system, so its package opens both sides.
+        if 'from' not in opened or 'to' not in opened:
+            pkg.fail(f'{rel}: a {st.get("kind")} binding in the package opens both its sides; this one does not')
+            continue
+        if opened['to'] not in scopes or st.get('links_from') is None:
+            continue
+        linked_from, bound_at = st.get('links_from'), st.get('bound_at')
+        if not (_is_utc_second(linked_from) and _is_utc_second(bound_at)):
+            pkg.fail(f'{rel}: links_from and bound_at are not UTC seconds')
+            continue
+        linked = opened['from']
+        linked_key = linked if linked.startswith('route:') else f'scope:{linked}'
+        for m in current:
+            f, t = m['period']
+            if not (f <= bound_at and linked_from < t):
+                continue
+            listed = m['statement'].get('bindings') or []
+            if sha not in listed:
+                issued = m['statement'].get('issued_at')
+                before = ' (issued before the binding)' if isinstance(issued, str) and issued < bound_at else ''
+                pkg.fail(f"{m['rel']}: the system manifest for {f} to {t}{before} does not list binding {sha[:16]}..., "
+                         f"whose history from {linked_from} reaches into its period")
+            elif linked_key not in m['keys']:
+                pkg.fail(f"{m['rel']}: binding {sha[:16]}... links {linked_key} to the system from {linked_from}, but "
+                         f"the manifest for {f} to {t} does not list that key")
+    for rel, st, _fingerprint in transitions:
+        authority = st.get('authority', {}).get('binding_statement_sha256') if isinstance(st.get('authority'),
+                                                                                           dict) else None
+        if authority not in bindings:
+            pkg.fail(f'{rel}: names binding {str(authority)[:16]}... as its authority, which is not in the package')
+            continue
+        if isinstance(st.get('route_id'), str) and st.get('transition_id') != transition_id_of(authority,
+                                                                                               st['route_id']):
+            pkg.fail(f'{rel}: transition_id is not the one its binding and route give')
+        at = st.get('at')
+        sides = (st.get('from') if isinstance(st.get('from'), list) else []) + \
+            ([st['to']] if isinstance(st.get('to'), dict) else [])
+        for side in sides:
+            chain_id = side.get('chain_id') if isinstance(side, dict) else None
+            if not isinstance(chain_id, str):
+                continue  # a side another system holds, named only by commitment
+            if v2_chain_id_problem(chain_id):
+                pkg.fail(f'{rel}: names chain {chain_id!r}, which is not a v2 chain id')
+                continue
+            key = v2_registry_key(chain_id)
+            serving = [m for m in current if isinstance(at, str) and m['period'][0] <= at < m['period'][1]]
+            if serving and not any(key in m['keys'] for m in serving):
+                pkg.fail(f'{rel}: moves chain {chain_id} of key {key} at {at}, which the system manifest for that '
+                         f'time does not list')
+
+
+def load_transitions(pkg, keys):
+    """The transition records the package carries, each verified under the
+    evidence key that signed it: [(file, statement, fingerprint)]."""
+    out = []
+    for rel, doc in pkg.json_files(SYSTEM_TRANSITIONS_DIR):
+        claimed = doc.get('statement') if isinstance(doc, dict) and isinstance(doc.get('statement'), dict) else {}
+        status, statement, fingerprint, problem = verify_evidence_statement(
+            doc, TRANSITION_FORMAT, keys, (claimed.get('cell_id'), claimed.get('sealer_id')))
+        if status == PASSED and statement.get('org_id') != pkg.org_id:
+            status, problem = FAILED, f"the transition is of organization {statement.get('org_id')!r}"
+        if status == FAILED:
+            pkg.fail(f'{rel}: {problem}')
+        elif status == CANNOT_EVALUATE:
+            pkg.cannot.append(f'CANNOT EVALUATE {rel}: {problem}')
+        else:
+            out.append((rel, statement, fingerprint))
+    return out
+
+
+def verify_evidence_statement(doc, fmt, keys, sealer=None):
+    """(status, statement, fingerprint, problem) for a statement a sealer's
+    evidence key signs (Ed25519 over format || 0x00 || its RFC 8785 bytes,
+    128 lowercase hex characters), resolved through the package's attested
+    or pinned keys. `sealer` is (cell_id, sealer_id) when known: an attested
+    key must be attested for it."""
+    if not isinstance(doc, dict) or not isinstance(doc.get('statement'), dict):
+        return FAILED, None, None, 'carries no statement object'
+    st = doc['statement']
+    if st.get('format') != fmt:
+        return FAILED, None, None, f"format {st.get('format')!r} is not {fmt!r}"
+    sig = doc.get('signature')
+    if not (isinstance(sig, str) and _SIG_HEX_RE.fullmatch(sig)):
+        return FAILED, None, None, 'signature is not 128 lowercase hex characters'
+    fingerprint, key_seq = st.get('key_fingerprint'), st.get('key_seq')
+    if not _is_fingerprint(fingerprint) or not (_is_count(key_seq) and key_seq >= 1):
+        return FAILED, None, None, 'carries no well-formed key_fingerprint and key_seq'
+    if keys.mode == 'none':
+        return CANNOT_EVALUATE, None, None, (f'{NO_PINNED_KEY}; pass --attestation-key (the cell\'s attestation key) '
+                                             f'or --gateway-key (the sealer\'s own key)')
+    key, problem = keys.resolve(fingerprint, key_seq)
+    if problem:
+        return FAILED, None, None, problem
+    if keys.mode == 'attested' and sealer is not None:
+        attested_for = {(a['cell_id'], a['sealer_id']) for a in keys.attestations if a['fingerprint'] == fingerprint}
+        if sealer not in attested_for:
+            return FAILED, None, None, (f'key {fingerprint} is attested for {sorted(attested_for)}, not for sealer '
+                                        f'{sealer[1]} in cell {sealer[0]}')
+    try:
+        message = fmt.encode('ascii') + b'\x00' + jcs_dumps(st).encode('utf-8')
+    except ValueError as exc:
+        return FAILED, None, None, f'the statement has no RFC 8785 form ({exc})'
+    if not ed25519_verify(key, message, bytes.fromhex(sig)):
+        return FAILED, None, None, f'the signature does not verify under {fingerprint}'
+    return PASSED, st, fingerprint, None
+
+
+def load_run(pkg, keys, sealer_kind, sealer_id, run_id, cell_id):
+    """The run's verified root statements by registry_seq, checked to link
+    each to the one before it, or None when the package lacks the run."""
+    base = (SYSTEM_REGISTRY_DIR, sealer_id, run_id)
+    if not pkg.root.joinpath(*base, 'roots').is_dir():
+        return None
+    roots = {}
+    for rel, doc in pkg.json_files(*base, 'roots'):
+        status, st, _fp, problem = verify_evidence_statement(doc, REGISTRY_ROOT_FORMAT, keys, (cell_id, sealer_id))
+        if status == CANNOT_EVALUATE:
+            pkg.cannot.append(f'CANNOT EVALUATE {rel}: {problem}')
+            continue
+        if status == FAILED:
+            pkg.fail(f'{rel}: {problem}')
+            continue
+        missing = [f for f in REGISTRY_ROOT_FIELDS if f not in st]
+        seq = st.get('registry_seq')
+        if missing or not _is_count(seq) or Path(rel).name != f'{seq:020d}.json':
+            pkg.fail(f'{rel}: the root statement is malformed or misnamed ({", ".join(missing) or "registry_seq"})')
+            continue
+        if (st['sealer_kind'], st['sealer_id'], st['run_id']) != (sealer_kind, sealer_id, run_id) \
+                or st.get('cell_id', cell_id) != cell_id or st.get('org_id', pkg.org_id) != pkg.org_id:
+            pkg.fail(f'{rel}: the root statement is of another sealer, run, cell or organization')
+            continue
+        if (st['construction'] != REGISTRY_CONSTRUCTION or st['vrf_suite'] != REGISTRY_VRF_SUITE
+                or _hex32(st['root']) is None or _hex32(st['vrf_public_key']) is None
+                or not isinstance(st['final'], bool) or not isinstance(st['anchored'], bool)):
+            pkg.fail(f'{rel}: the root statement is not a {REGISTRY_CONSTRUCTION} root this verifier reads')
+            continue
+        roots[seq] = {'rel': rel, 'statement': st, 'sha': statement_sha256(st)}
+    ordered = sorted(roots)
+    for a, b in zip(ordered, ordered[1:]):
+        if b != a + 1 or roots[b]['statement']['previous'] != roots[a]['sha']:
+            pkg.fail(f"{roots[b]['rel']}: does not follow root seq={a} (each root names the one before it)")
+        if roots[a]['statement']['final']:
+            pkg.fail(f"{roots[b]['rel']}: a root after the run's final root seq={a}")
+        if roots[b]['statement']['vrf_public_key'] != roots[a]['statement']['vrf_public_key']:
+            pkg.fail(f"{roots[b]['rel']}: names another VRF key than the run's earlier roots")
+    if ordered and ordered[0] == 0 and roots[0]['statement']['previous'] is not None:
+        pkg.fail(f"{roots[0]['rel']}: the run's first root names a previous root")
+    return roots
+
+
+def check_runs(pkg, keys, current, packs):
+    """Rules 2 to 6 over every run a coverage statement lists."""
+    by_chain = {}
+    for pack in packs:
+        if pack['v2']:
+            by_chain.setdefault((pack['chain'].get('chain_id'), pack['chain'].get('run_id')), []).append(pack)
+    for chain_key, found in by_chain.items():
+        if len(found) > 1:
+            pkg.fail(f"chain {chain_key[0]} of run {chain_key[1]} is in the package more than once "
+                     f"({', '.join(p['label'] for p in found)})")
+    proven = {}  # (chain_id, run_id) -> highest head sequence an anchored or final root proves
+    listed_runs, unestablished_cells = {}, set()
+    for m in current:
+        for rel, cov, interval in m['coverage']:
+            if cov.get('established') is not True:
+                reason = cov.get('reason')
+                if cov.get('established') is not False or reason not in COVERAGE_NOT_ESTABLISHED_REASONS:
+                    pkg.fail(f'{rel}: established is neither true nor false with a reason this verifier reads')
+                else:
+                    unestablished_cells.add(cov.get('cell_id'))
+                    pkg.not_established.append(
+                        f"COVERAGE NOT ESTABLISHED: cell {cov['cell_id']} from {interval[0]} to {interval[1]}: the "
+                        f"control plane could not establish which runs held the system ({reason})")
+                continue
+            if cov.get('others_hold_none') is not True:
+                pkg.fail(f'{rel}: does not state that no other run held a chain of the system\'s keys')
+            runs = cov.get('runs') if isinstance(cov.get('runs'), list) else []
+            for run in runs:
+                ident = tuple(run.get(k) if isinstance(run, dict) else None
+                              for k in ('sealer_kind', 'sealer_id', 'run_id'))
+                if not all(isinstance(x, str) and x for x in ident):
+                    pkg.fail(f'{rel}: lists a run without its sealer and run id')
+                    continue
+                listed_runs.setdefault(ident, []).append((rel, cov, interval, run, m['keys']))
+    for (sealer_kind, sealer_id, run_id), listings in sorted(listed_runs.items()):
+        cell_id = listings[0][1]['cell_id']
+        roots = load_run(pkg, keys, sealer_kind, sealer_id, run_id, cell_id)
+        if roots is None:
+            pkg.fail(f'run {run_id} of {sealer_kind} {sealer_id} is listed by {listings[0][0]} but is not in the '
+                     f'package ({SYSTEM_REGISTRY_DIR}/{sealer_id}/{run_id}/)')
+            continue
+        by_sha = {r['sha']: seq for seq, r in roots.items()}
+        proofs = {}
+        for rel, doc in pkg.json_files(SYSTEM_REGISTRY_DIR, sealer_id, run_id, 'proofs'):
+            stem = Path(rel).stem
+            if not (stem.isdigit() and isinstance(doc, list)):
+                pkg.fail(f'{rel}: a proofs file is a list named by its registry_seq')
+                continue
+            proofs[int(stem)] = {p.get('key'): p for p in doc if isinstance(p, dict) and isinstance(p.get('key'), str)}
+        anchors = {}
+        for rel, doc in pkg.json_files(SYSTEM_REGISTRY_DIR, sealer_id, run_id, 'anchors'):
+            st = doc.get('statement') if isinstance(doc, dict) else None
+            if isinstance(st, dict) and _is_count(st.get('registry_seq')):
+                anchors[st['registry_seq']] = (rel, st)
+        checked, newest_proving, run_keys, period_end = set(), None, set(), None
+        for rel, cov, interval, run, system_keys in listings:
+            first, last = by_sha.get(run.get('first_root_sha256')), by_sha.get(run.get('last_root_sha256'))
+            if first is None:
+                pkg.fail(f'{rel}: run {run_id} starts at root {str(run.get("first_root_sha256"))[:16]}..., which is '
+                         f'not in the package')
+                continue
+            if last is None:
+                newest = max(roots) if roots else None
+                pkg.fail(f'{rel}: run {run_id} ends at root {str(run.get("last_root_sha256"))[:16]}..., which is not '
+                         f'in the package (its newest root here is seq={newest}): a stale root proves nothing after it')
+                continue
+            if last < first or any(s not in roots for s in range(first, last + 1)):
+                pkg.fail(f'{rel}: the roots of run {run_id} from seq={first} to seq={last} are not all in the package')
+                continue
+            if run.get('final') is True and not roots[last]['statement']['final']:
+                pkg.fail(f'{rel}: says run {run_id} is final, but its root seq={last} is not its final root')
+            proving = [s for s in range(first, last + 1)
+                       if roots[s]['statement']['anchored'] or roots[s]['statement']['final']]
+            if not proving:
+                pkg.fail(f'{rel}: run {run_id} has no anchored or final root from seq={first} to seq={last}')
+                continue
+            for s in proving:
+                check_root_proofs(pkg, roots[s], anchors.get(s), proofs.get(s, {}), system_keys, sealer_id, run_id,
+                                  by_chain, proven, checked)
+            newest_proving = max(proving[-1], newest_proving if newest_proving is not None else -1)
+            run_keys |= system_keys
+            period_end = max(interval[1], period_end or interval[1])
+        if newest_proving is not None:
+            check_uncovered(pkg, roots[newest_proving], period_end, run_keys, run_id, by_chain, proven)
+    # Every v2 chain pack is a chain of one of the system's keys, held by a
+    # run a coverage statement lists.
+    all_keys = set().union(*(m['keys'] for m in current)) if current else set()
+    for (chain_id, run_id), found in sorted(by_chain.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+        key = v2_registry_key(chain_id) if isinstance(chain_id, str) and not v2_chain_id_problem(chain_id) else None
+        if key not in all_keys:
+            pkg.fail(f"{found[0]['label']}: chain {chain_id} is of key {key}, which is not one of the system's keys")
+        elif not any(ident[2] == run_id and ident[0] == found[0]['chain'].get('sealer_kind')
+                     and ident[1] == found[0]['chain'].get('sealer_id') for ident in listed_runs):
+            if found[0]['chain'].get('cell_id') in unestablished_cells:
+                continue  # reported above: completeness is not established for its cell
+            pkg.fail(f"{found[0]['label']}: chain {chain_id} is of run {run_id}, which no coverage statement in the "
+                     f"package lists")
+
+
+def check_root_proofs(pkg, root, anchor, proofs, system_keys, sealer_id, run_id, by_chain, proven, checked):
+    """Rules 4 and 5 at one anchored or final root: a proof of every key of
+    the system, and every chain a present key lists is in the package,
+    walked to the head the root lists. `checked` holds the (root, key) pairs
+    already judged, for a run two coverage statements list."""
+    st, seq = root['statement'], root['statement']['registry_seq']
+    if st['anchored'] and (seq, None) not in checked:
+        checked.add((seq, None))
+        if anchor is None:
+            pkg.fail(f"{root['rel']}: an anchored root with no anchor statement")
+        else:
+            rel, a = anchor
+            if (a.get('v') != ANCHOR_V2_FORMAT or a.get('sealer_id') != sealer_id or a.get('run_id') != run_id
+                    or a.get('registry_root_statement_sha256') != root['sha']):
+                pkg.fail(f'{rel}: the anchor statement does not commit to root seq={seq}')
+    root_hash, vrf_public = bytes.fromhex(st['root']), bytes.fromhex(st['vrf_public_key'])
+    for key in sorted(system_keys):
+        if (seq, key) in checked:
+            continue
+        checked.add((seq, key))
+        proof = proofs.get(key)
+        if proof is None:
+            pkg.fail(f"{root['rel']}: no proof of key {key} at root seq={seq}")
+            continue
+        value, problem = registry_proof_problem(root_hash, vrf_public, seq, proof)
+        if problem:
+            pkg.fail(f"{root['rel']}: the proof of key {key} at root seq={seq} is refused: {problem}")
+            continue
+        if value is None:
+            continue
+        chains = value.get('chains') if value.get('format') == REGISTRY_LEAF_FORMAT else None
+        if not isinstance(chains, list):
+            pkg.fail(f"{root['rel']}: the value of key {key} at root seq={seq} is not a {REGISTRY_LEAF_FORMAT} value")
+            continue
+        for entry in chains:
+            check_listed_chain(pkg, root, key, entry, run_id, by_chain, proven)
+
+
+def check_listed_chain(pkg, root, key, entry, run_id, by_chain, proven):
+    seq = root['statement']['registry_seq']
+    chain_id = entry.get('chain_id') if isinstance(entry, dict) else None
+    head = entry.get('head') if isinstance(entry, dict) else None
+    if not isinstance(chain_id, str) or v2_chain_id_problem(chain_id) or v2_registry_key(chain_id) != key:
+        pkg.fail(f"{root['rel']}: key {key} at root seq={seq} lists a chain that is not one of its key")
+        return
+    if head is None:
+        return
+    if not (isinstance(head, dict) and _is_count(head.get('sequence')) and _hex32(head.get('event_hash'))):
+        pkg.fail(f"{root['rel']}: chain {chain_id} at root seq={seq} lists a malformed head")
+        return
+    found = by_chain.get((chain_id, run_id))
+    retired = entry.get('retired_through')
+    if not found:
+        if _is_count(retired) and retired >= head['sequence']:
+            pkg.notes.append(f"RETIRED: chain {chain_id} of run {run_id} through seq={retired} under a signed "
+                             f"retirement; not in the package")
+            return
+        pkg.fail(f"chain {chain_id} of run {run_id} is listed under key {key} at root seq={seq} with head "
+                 f"seq={head['sequence']}, but is not in the package")
+        return
+    pack = found[0]
+    if not pack['passed']:
+        return  # its own walk failed and says why
+    if head['sequence'] not in pack['seqs'] or _pack_event_hash(pack, head['sequence']) != head['event_hash']:
+        pkg.fail(f"{pack['label']}: root seq={seq} lists chain {chain_id} at head seq={head['sequence']} "
+                 f"({head['event_hash'][:16]}...), which the chain pack does not hold")
+        return
+    first = entry.get('first_sequence')
+    if _is_count(first) and pack['seqs'] and pack['seqs'][0] > first:
+        retired_spans = [(e['first_sequence'], e['last_sequence'] + 1)
+                         for e in pack['manifest'].get('retirements') or [] if isinstance(e, dict)
+                         and _is_count(e.get('first_sequence')) and _is_count(e.get('last_sequence'))]
+        if _uncovered(retired_spans, first, pack['seqs'][0]):
+            pkg.fail(f"{pack['label']}: starts at seq={pack['seqs'][0]}, but the registry lists chain {chain_id} "
+                     f"from seq={first} and no retirement covers the records before it")
+    proven[(chain_id, run_id)] = max(proven.get((chain_id, run_id), -1), head['sequence'])
+
+
+def check_uncovered(pkg, last_proving, period_end, system_keys, run_id, by_chain, proven):
+    """Rule 6: records past what the run's last anchored or final root proves.
+    For a final run they fail; for a live run they are reported uncovered."""
+    st = last_proving['statement']
+    for (chain_id, chain_run), found in sorted(by_chain.items()):
+        if chain_run != run_id or not isinstance(chain_id, str) or v2_chain_id_problem(chain_id) \
+                or v2_registry_key(chain_id) not in system_keys:
+            continue
+        pack = found[0]
+        if not pack['passed']:
+            continue  # its own walk failed and says why
+        through = proven.get((chain_id, run_id), -1)
+        beyond = [s for s in pack['seqs'] if s > through]
+        if not beyond:
+            continue
+        span = _seq_range(beyond)
+        if st['final']:
+            pkg.fail(f"{pack['label']}: chain {chain_id} holds {span} past the head its run's final root "
+                     f"seq={st['registry_seq']} lists")
+        else:
+            what = 'opened after that root' if through < 0 else f"past the head seq={through} it lists"
+            pkg.uncovered.append(
+                f"UNCOVERED {pack['label']}: chain {chain_id} {span}, {what}: walked and verified, not proven "
+                f"complete (run {run_id} is not final; its last anchored root seq={st['registry_seq']} is of "
+                f"{st['computed_at']}, the period runs to {period_end})")
+
+
+def verify_system_package(manifest_path, manifest, args, attestation_pins, chain_keys):
+    """Verify a system package and return its exit code."""
+    pkg = SystemPackage(manifest_path.parent, manifest)
+    lo, hi = pkg.period
+    if args.records or args.bucket or args.s3_bucket or args.evidence_keys:
+        print('ERROR: a system package carries its records in its chain packs; pass --manifest alone',
+              file=sys.stderr)
+        return EXIT_CANNOT_EVALUATE
+    print(f'SYSTEM PACKAGE: AI system {pkg.system_id} of organization {pkg.org_id}, {lo} to {hi}')
+    packs = walk_scope_packs(pkg, args)
+    keys = load_evidence_keys(pkg.root, attestation_pins, chain_keys)
+    pkg.failures += keys.failures
+    for a in keys.attestations:
+        if a['org_id'] != pkg.org_id:
+            pkg.fail(f"evidence keys: an attestation of organization {a['org_id']!r} in the package of "
+                     f"{pkg.org_id!r}")
+    if not attestation_pins:
+        pkg.cannot.append('CANNOT EVALUATE completeness: the control plane\'s statements say what belongs to the '
+                          'system; pass --attestation-key with the cell\'s attestation key to check them')
+    else:
+        current, bindings, system_keys = check_control_plane(pkg, attestation_pins)
+        transitions = load_transitions(pkg, keys)
+        check_bindings(pkg, current, bindings, transitions, system_keys)
+        check_runs(pkg, keys, current, packs)
+        for pack in packs:
+            if not pack['v2']:
+                scope = pack['chain'].get('scope_id')
+                if f'scope:{scope}' not in system_keys:
+                    pkg.fail(f"{pack['label']}: a legacy chain of scope {scope!r}, which is not one of the "
+                             f"system's scopes")
+                else:
+                    pkg.notes.append(f"LEGACY {pack['label']}: chain {pack['chain'].get('chain_id')} of scope {scope} "
+                                     f"is verified as a chain; completeness starts at cutover")
+        if system_keys:
+            pkg.notes.append(f"KEYS: the system's registry keys for the period: {', '.join(sorted(system_keys))}")
+    for line in pkg.notes + pkg.uncovered + pkg.not_established + pkg.cannot + pkg.failures:
+        print(line)
+    if pkg.failures:
+        print(f'FAILED: the system package does not verify ({len(pkg.failures)} failure(s)).')
+        return EXIT_FAIL
+    if pkg.cannot:
+        print('CANNOT EVALUATE: the system package\'s completeness cannot be evaluated.')
+        return EXIT_CANNOT_EVALUATE
+    if pkg.not_established:
+        print('COVERAGE NOT ESTABLISHED: every record verified, but completeness is not established for the cells '
+              'and periods above.')
+        return EXIT_COVERAGE_NOT_ESTABLISHED
+    if pkg.uncovered:
+        print(f'UNCOVERED RECORDS: every record verified; the {len(pkg.uncovered)} span(s) above are not proven '
+              f'complete.')
+        return EXIT_UNCOVERED
+    if pkg.unsigned and not args.allow_unsigned:
+        print('AUTHENTICITY NOT ESTABLISHED: a chain pack carries no signature.')
+        return EXIT_UNSIGNED
+    print(f'OK: the system package is complete for {lo} to {hi}: {len(packs)} chain pack(s) verified.')
+    return EXIT_OK
+
+
+def evidence_v2_self_test():
+    """Evidence format v2: RFC 9381 ECVRF-EDWARDS25519-SHA512-TAI examples 16
+    to 18 through vrf_verify, and a proof refused under a wrong alpha or with
+    a flipped byte; the record v2 hash and genesis known answers, one per
+    attribution state, and a claim changed changes the hash; each malformed
+    attribution refused with its reason; a registry presence and absence
+    proof checked under their root, and a changed value or a dropped sibling
+    refused; a project id in an earlier manifest or head read as its scope
+    id; the capabilities and version advertised."""
+    ok = True
+
+    def check(label, passed, what, detail=''):
+        nonlocal ok
+        if passed:
+            print(f'SELF-TEST assertion {label} PASS: {what}')
+        else:
+            print(f'SELF-TEST assertion {label} FAIL: {what} {detail}', file=sys.stderr)
+            ok = False
+
+    # RFC 9381 section B.3, examples 16 to 18: (public key, alpha, pi, beta).
+    tai = (
+        ('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', '',
+         '8657106690b5526245a92b003bb079ccd1a92130477671f6fc01ad16f26f723f26f8a57ccaed74ee1b190bed1f479d9727d2d0f9b005a6e456a35d4fb0daab1268a1b0db10836d9826a528ca76567805',
+         '90cf1df3b703cce59e2a35b925d411164068269d7b2d29f3301c03dd757876ff66b71dda49d2de59d03450451af026798e8f81cd2e333de5cdf4f3e140fdd8ae'),
+        ('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c', '72',
+         'f3141cd382dc42909d19ec5110469e4feae18300e94f304590abdced48aed5933bf0864a62558b3ed7f2fea45c92a465301b3bbf5e3e54ddf2d935be3b67926da3ef39226bbc355bdc9850112c8f4b02',
+         'eb4440665d3891d668e7e0fcaf587f1b4bd7fbfe99d0eb2211ccec90496310eb5e33821bc613efb94db5e5b54c70a848a0bef4553a41befc57663b56373a5031'),
+        ('fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025', 'af82',
+         '9bc0f79119cc5604bf02d23b4caede71393cedfbb191434dd016d30177ccbf8096bb474e53895c362d8628ee9f9ea3c0e52c7a5c691b6c18c9979866568add7a2d41b00b05081ed0f58ee5e31b3a970e',
+         '645427e5d00c62a23fb703732fa5d892940935942101e456ecca7bb217c61c452118fec1219202a0edcf038bb6373241578be7217ba85a2687f7a0310b2df19f'),
+    )
+    vrf_ok, vrf_detail = True, []
+    for pk, alpha, pi, beta in tai:
+        public, alpha_b, pi_b = bytes.fromhex(pk), bytes.fromhex(alpha), bytes.fromhex(pi)
+        got = vrf_verify(public, alpha_b, pi_b)
+        flipped = bytearray(pi_b)
+        flipped[40] ^= 1
+        if (got is None or got.hex() != beta or vrf_verify(public, alpha_b + b'\x00', pi_b) is not None
+                or vrf_verify(public, alpha_b, bytes(flipped)) is not None):
+            vrf_ok = False
+            vrf_detail.append(alpha or '(empty)')
+    check('49a', vrf_ok, 'RFC 9381 TAI examples 16 to 18 verify to their beta; a wrong alpha and a flipped proof '
+                         'byte are refused', ' '.join(vrf_detail))
+
+    # The record v2 known answers (contract meilynx.audit.record.v2), one per
+    # attribution state, over the same inner record.
+    state_vectors = json.loads(
+        '[{"attribution":{"ai_system_id":"sys_fx01","attribution_state":"draft","cell_id":"cell_fx01","chain_'
+        'id":"s.0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10.proxy","environment":"production","org_id":"7d1c0f5e-3b8'
+        'a-4f62-9a4e-2c6b1d8e9f01","run_id":"run_fx01","scope_id":"0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10","sea'
+        'ler_id":"gw_fx01","sealer_kind":"gateway"},"event_hash":"ab05f5d17920a4bb3053be9a46c27b9e43db3ffcf76'
+        'cf55e0b57c4510fb5aa3f","inner_event_hash":"0c6e46d4e64268969ba71c45c307832c23e6a3dc13b336d063df7c27d'
+        '963db42","inner_schema_version":"v1.25"},{"attribution":{"attribution_state":"unbound","cell_id":"ce'
+        'll_fx01","chain_id":"r.rte_fx01.3.proxy","environment":"production","org_id":"7d1c0f5e-3b8a-4f62-9a4'
+        'e-2c6b1d8e9f01","route_epoch":"3","route_id":"rte_fx01","run_id":"run_fx01","sealer_id":"gw_fx01","s'
+        'ealer_kind":"gateway"},"event_hash":"8d927ba0a63d316b5014bd64892819040feca9defe19828cfa5643b0ce7d1c1'
+        '3","inner_event_hash":"0c6e46d4e64268969ba71c45c307832c23e6a3dc13b336d063df7c27d963db42","inner_sche'
+        'ma_version":"v1.25"},{"attribution":{"attribution_state":"connection","cell_id":"cell_fx01","chain_i'
+        'd":"c.conn_fx01.compliance","connection_id":"conn_fx01","environment":"production","org_id":"7d1c0f5'
+        'e-3b8a-4f62-9a4e-2c6b1d8e9f01","run_id":"run_fx01","sealer_id":"col_fx01","sealer_kind":"collector"}'
+        ',"event_hash":"ad530db86aa9fdedf70d36147cba9a645d83ff70548bc36a84ac164628b87006","inner_event_hash":'
+        '"0c6e46d4e64268969ba71c45c307832c23e6a3dc13b336d063df7c27d963db42","inner_schema_version":"v1.25"},{'
+        '"attribution":{"attribution_state":"sealer","cell_id":"cell_fx01","chain_id":"g.proxy","environment"'
+        ':"production","org_id":"7d1c0f5e-3b8a-4f62-9a4e-2c6b1d8e9f01","run_id":"run_fx01","sealer_id":"gw_fx'
+        '01","sealer_kind":"gateway"},"event_hash":"4db4b8121a03c77f05e778b3d6d42989837e11eecebb50355a432255c'
+        '5cc9dab","inner_event_hash":"0c6e46d4e64268969ba71c45c307832c23e6a3dc13b336d063df7c27d963db42","inne'
+        'r_schema_version":"v1.25"}]'
+    )
+    rejected_attributions = json.loads(
+        '[{"attribution":{"attribution_state":"bound","cell_id":"cell_fx01","chain_id":"s.0b6f8f2e-3a43-4b8b-'
+        '9b39-1c0f6f3f2a10.proxy","environment":"production","org_id":"7d1c0f5e-3b8a-4f62-9a4e-2c6b1d8e9f01",'
+        '"route_epoch":"0","route_id":"rte_fx01","run_id":"run_fx01","scope_id":"0b6f8f2e-3a43-4b8b-9b39-1c0f'
+        '6f3f2a10","sealer_id":"gw_fx01","sealer_kind":"gateway"},"why":"bound without ai_system_id"},{"attri'
+        'bution":{"ai_system_id":"sys_fx01","attribution_state":"unbound","cell_id":"cell_fx01","chain_id":"r'
+        '.rte_fx01.0.proxy","environment":"production","org_id":"7d1c0f5e-3b8a-4f62-9a4e-2c6b1d8e9f01","route'
+        '_epoch":"0","route_id":"rte_fx01","run_id":"run_fx01","scope_id":"0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a'
+        '10","sealer_id":"gw_fx01","sealer_kind":"gateway"},"why":"unbound naming a scope"},{"attribution":{"'
+        'attribution_state":"sealer","cell_id":"cell_fx01","chain_id":"g.proxy","environment":"production","o'
+        'rg_id":"7d1c0f5e-3b8a-4f62-9a4e-2c6b1d8e9f01","route_epoch":"0","route_id":"rte_fx01","run_id":"run_'
+        'fx01","sealer_id":"gw_fx01","sealer_kind":"gateway"},"why":"sealer naming a route"},{"attribution":{'
+        '"ai_system_id":"sys_fx01","attribution_state":"bound","cell_id":"cell_fx01","chain_id":"proxy","envi'
+        'ronment":"production","org_id":"7d1c0f5e-3b8a-4f62-9a4e-2c6b1d8e9f01","route_epoch":"0","route_id":"'
+        'rte_fx01","run_id":"run_fx01","scope_id":"0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10","sealer_id":"gw_fx01'
+        '","sealer_kind":"gateway"},"why":"v1 chain id"},{"attribution":{"ai_system_id":"sys_fx01","attributi'
+        'on_state":"bound","cell_id":"cell_fx01","chain_id":"s.9a1e7d0c-55b2-4c1b-8f0e-2d7b3c4a5e60.proxy","e'
+        'nvironment":"production","org_id":"7d1c0f5e-3b8a-4f62-9a4e-2c6b1d8e9f01","route_epoch":"0","route_id'
+        '":"rte_fx01","run_id":"run_fx01","scope_id":"0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10","sealer_id":"gw_f'
+        'x01","sealer_kind":"gateway"},"why":"an s. chain of another scope"},{"attribution":{"ai_system_id":"'
+        'sys_fx01","attribution_state":"bound","cell_id":"cell_fx01","chain_id":"r.rte_fx01.0.proxy","environ'
+        'ment":"production","org_id":"7d1c0f5e-3b8a-4f62-9a4e-2c6b1d8e9f01","route_epoch":"0","route_id":"rte'
+        '_fx01","run_id":"run_fx01","scope_id":"0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10","sealer_id":"gw_fx01","'
+        'sealer_kind":"gateway"},"why":"a bound record in an r. chain"},{"attribution":{"ai_system_id":"sys_f'
+        'x01","attribution_state":"bound","cell_id":"cell_fx01","chain_id":"s.0b6f8f2e-3a43-4b8b-9b39-1c0f6f3'
+        'f2a10.proxy","connection_id":"conn_fx01","environment":"production","org_id":"7d1c0f5e-3b8a-4f62-9a4'
+        'e-2c6b1d8e9f01","route_epoch":"0","route_id":"rte_fx01","run_id":"run_fx01","scope_id":"0b6f8f2e-3a4'
+        '3-4b8b-9b39-1c0f6f3f2a10","sealer_id":"gw_fx01","sealer_kind":"gateway"},"why":"a gateway record nam'
+        'ing a connection"},{"attribution":{"ai_system_id":"sys_fx01","attribution_state":"bound","cell_id":"'
+        'cell_fx01","chain_id":"c.conn_fx01.0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10.bedrock_invocations","enviro'
+        'nment":"production","org_id":"7d1c0f5e-3b8a-4f62-9a4e-2c6b1d8e9f01","route_epoch":"0","route_id":"rt'
+        'e_fx01","run_id":"run_fx01","scope_id":"0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10","sealer_id":"gw_fx01",'
+        '"sealer_kind":"collector"},"why":"a collector chain without its connection"},{"attribution":{"ai_sys'
+        'tem_id":"sys_fx01","attribution_state":"bound","cell_id":"cell_fx01","chain_id":"s.0b6f8f2e-3a43-4b8'
+        'b-9b39-1c0f6f3f2a10.proxy","environment":"production","org_id":"7d1c0f5e-3b8a-4f62-9a4e-2c6b1d8e9f01'
+        '","route_epoch":"01","route_id":"rte_fx01","run_id":"run_fx01","scope_id":"0b6f8f2e-3a43-4b8b-9b39-1'
+        'c0f6f3f2a10","sealer_id":"gw_fx01","sealer_kind":"gateway"},"why":"route_epoch not decimal"},{"attri'
+        'bution":{"ai_system_id":"sys_fx01","attribution_state":"bound","cell_id":"cell_fx01","chain_id":"s.0'
+        'b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10.proxy","environment":"production","org_id":"7d1c0f5e-3b8a-4f62-9'
+        'a4e-2c6b1d8e9f01","route_epoch":"0","route_id":"rte_fx01","run_id":"run_fx01","scope_id":"0b6f8f2e-3'
+        'a43-4b8b-9b39-1c0f6f3f2a10","sealer_id":"gw_fx01","sealer_kind":"replica"},"why":"unknown sealer_kin'
+        'd"},{"attribution":{"ai_system_id":"sys_fx01","attribution_state":"bound","cell_id":"cell_fx01","cha'
+        'in_id":"s.0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10.proxy","environment":"production","org_id":"7d1c0f5e-'
+        '3b8a-4f62-9a4e-2c6b1d8e9f01","project_id":"0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10","route_epoch":"0","'
+        'route_id":"rte_fx01","run_id":"run_fx01","scope_id":"0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10","sealer_i'
+        'd":"gw_fx01","sealer_kind":"gateway"},"why":"unknown member"}]'
+    )
+    present_proof = json.loads(
+        '{"key":"scope:0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10","position":"642dd2473e2c75bac4654a2e237ed2bffb1a'
+        '91fb259d4a32f06524aff32564b1","registry_seq":12,"siblings":["a28f277c47bf69c244689cbf4bc7c72c5f496e6'
+        '272a9570f77ebe4804b833016","acacd6e2173ffebe4aba75af98d3c92422674e033adfecc258371590eb6e107b","5e7bf'
+        '66ceeb9c1706387962a1d46583c3417ad818b063f796676391c00191a44","d2a4f524ae1c88fecace4d96ea934bea9d0355'
+        'dd5a74f27c724ac8b9923b1a23","d2a4f524ae1c88fecace4d96ea934bea9d0355dd5a74f27c724ac8b9923b1a23","d2a4'
+        'f524ae1c88fecace4d96ea934bea9d0355dd5a74f27c724ac8b9923b1a23","d2a4f524ae1c88fecace4d96ea934bea9d035'
+        '5dd5a74f27c724ac8b9923b1a23","9d989af0b9d8474a8fd0acf37ff684bb9cec5af33a5c8ea38a0f749ccadac54e"],"te'
+        'rminal":{"kind":"leaf"},"value":{"chains":[{"chain_id":"s.0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10.proxy'
+        '","first_sequence":0,"head":{"event_hash":"71d2d09070c5738514690197e9ad51ecbd0f7faec4da11e3cfd9027d2'
+        '0556546","sequence":2},"key_seq_at_open":1,"opened_at":"2026-12-18T10:00:00Z","state":"open"}],"form'
+        'at":"meilynx.registry.leaf.v1","key":"scope:0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10","salt":"84b69d9800'
+        '9beac7c76bebc6f83e4206b8589e18404168c64101fd942c7ed672","transitions":[]},"vrf_proof":"2a0c53d9e0deb'
+        '67af4ebf97d18686c43c6e4d59b2179764a86599d9dcf00db7913ca37d24a801eec40bc62c5057213bce437a9ba7c790ceb0'
+        '7cece2828cd06f2e5fbe2aa513b2d26f78418d33c9d0a0f"}'
+    )
+    absent_proof = json.loads(
+        '{"key":"scope:9a1e7d0c-55b2-4c1b-8f0e-2d7b3c4a5e60","position":"bf735e844ec3443b1aede569af0deb04e12e'
+        '9c359c588299d7a119691aad0514","registry_seq":12,"siblings":["9c44867af9a76e1ea4070c62ddd3a41affad6c1'
+        '5224fb44c955e824400a11768","3a77ea99c8407a56e4ac424adf57a82a89e7891dd4883ea97a0b49bc861cc141","cb147'
+        'cd9a864b7f599e7cb7dc6c5159709fac28253fc1230c995913af0c46aed","398112afdd1dcaa43c9bf209b3e642b57fae7c'
+        '80fa0c4ac744c43f9153ad53fd","c83bdde575cc4015d0d90176704a19b2d09fa39e2a7000889c67ace751f4a80c","95e6'
+        '065d3e5076732497c9a85b461c97ea6e1009c7226b3df98d599638469eef"],"terminal":{"kind":"other","position"'
+        ':"bce7b3a77a0fe541f632fed8ee814b08260deb87e62d59871440674d5fc01cad","value_hash":"315dc0f4ac1be659b9'
+        'c9ddbcb7578bff5094f707bc15b9fc337bfceea2f95acd"},"value":null,"vrf_proof":"2d7e22760a7a724b6c1c32496'
+        '07c0968125a5f0594aa89116da35d551c2d0eb8e4e0e5511de510b2d0ecf4270f7debc2b961ccf55e8750960cd98055c8f71'
+        '6ca0b42b85070cb08eaac9b20d2e4e28a0a"}'
+    )
+    registry_root = '4c660f6665fc066b431782f9fac9aa8eed608a7a7e63a5f764b188bdd385808e'
+    vrf_public = 'fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025'
+
+    hashes_ok, hash_detail = True, []
+    for v in state_vectors:
+        a = v['attribution']
+        got = record_v2_event_hash(v['inner_schema_version'], v['inner_event_hash'], a)
+        problem = v2_attribution_problem(a)
+        if got != v['event_hash'] or problem is not None:
+            hashes_ok = False
+            hash_detail.append(f"{a['attribution_state']}: {got} {problem}")
+        changed = dict(a, sealer_id=a['sealer_id'] + 'x')
+        if record_v2_event_hash(v['inner_schema_version'], v['inner_event_hash'], changed) == v['event_hash']:
+            hashes_ok = False
+            hash_detail.append(f"{a['attribution_state']}: a changed claim kept the hash")
+    check('49b', hashes_ok and len(state_vectors) == 4,
+          'the record v2 hash of each attribution state (draft, unbound, connection, sealer) is its known answer, '
+          'and a changed claim changes it', '; '.join(hash_detail))
+    check('49c', genesis_v2_hash('run_fx01', 's.0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10.proxy')
+          == '276df3a15f76c6aa9568ec99242f1c2f0a8270a060ac7a48821ca70f0aaaf4a8'
+          and genesis_v2_hash('run_fx02', 's.0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10.proxy')
+          != '276df3a15f76c6aa9568ec99242f1c2f0a8270a060ac7a48821ca70f0aaaf4a8',
+          'the v2 genesis is its known answer, and another run starts another chain')
+    accepted = [r['why'] for r in rejected_attributions if v2_attribution_problem(r['attribution']) is None]
+    check('49d', not accepted and len(rejected_attributions) == 11,
+          'each malformed attribution is refused (a state missing or carrying a claim, a v1 chain id, a chain of '
+          'another scope or route, a sealer kind or member this format does not define)', ', '.join(accepted))
+
+    root = bytes.fromhex(registry_root)
+    public = bytes.fromhex(vrf_public)
+    value, present_problem = registry_proof_problem(root, public, 12, present_proof)
+    absent_value, absent_problem = registry_proof_problem(root, public, 12, absent_proof)
+    changed = json.loads(json.dumps(present_proof))
+    changed['value']['chains'][0]['head']['sequence'] += 1
+    _, changed_problem = registry_proof_problem(root, public, 12, changed)
+    dropped = json.loads(json.dumps(present_proof))
+    dropped['siblings'] = dropped['siblings'][:-1]
+    _, dropped_problem = registry_proof_problem(root, public, 12, dropped)
+    _, other_root = registry_proof_problem(root, public, 13, present_proof)
+    check('49e', present_problem is None and value == present_proof['value'] and absent_problem is None
+          and absent_value is None and changed_problem is not None and dropped_problem is not None
+          and other_root is not None,
+          'a registry presence and an absence proof verify under their signed root; a changed value, a dropped '
+          'sibling and another root\'s sequence are refused',
+          f'{present_problem} {absent_problem} {changed_problem} {dropped_problem} {other_root}')
+
+    legacy = {'schema_version': '1.6', 'project_id': 'proj_fx01'}
+    v2 = {'schema_version': MANIFEST_V2, 'kind': MANIFEST_KIND_CHAIN, 'chain': {'scope_id': 'proj_fx01'}}
+    check('49f', manifest_scope_id(legacy) == manifest_scope_id(v2) == 'proj_fx01'
+          and head_scope_id({'format': 'meilynx.chain_head.v1', 'project_id': 'proj_fx01'}) == 'proj_fx01'
+          and head_scope_id({'format': CHAIN_HEAD_V3_FORMAT, 'scope_id': 'proj_fx01'}) == 'proj_fx01'
+          and manifest_v2_error(dict(v2, project_id='proj_fx01')) is not None,
+          'a project id in an earlier manifest or chain head reads as its scope id, and a 2.0 manifest naming a '
+          'project_id is refused')
+    check('49g', {'evidence-format-v2', 'system-package-v1'} <= VERIFIER_CAPABILITIES
+          and VERIFIER_VERSION == '0.25.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
+          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.25.0')
     return ok
 
 
@@ -22125,6 +24120,14 @@ def main():
             f'Has no effect on a signed pack, which must carry a valid signature.'
         ),
     )
+    parser.add_argument(
+        '--evidence-keys',
+        metavar='DIR',
+        help=(
+            'Read the attestations of the evidence keys from DIR instead of the evidence-keys directory '
+            'beside the manifest. A system package passes its own to each chain pack that carries none.'
+        ),
+    )
     args = parser.parse_args()
 
     if args.self_test:
@@ -22149,10 +24152,14 @@ def main():
         ok = pack_source_self_test() and ok
         ok = restored_backup_self_test() and ok
         ok = retention_policy_self_test() and ok
+        ok = evidence_v2_self_test() and ok
         sys.exit(0 if ok else 1)
 
-    if not (args.bucket or args.records or args.s3_bucket) or not args.manifest:
+    if not args.manifest:
         parser.error("--manifest plus one of --bucket / --s3-bucket / --records is required (or use --self-test)")
+    if not (args.bucket or args.records or args.s3_bucket) and not is_system_package_manifest(args.manifest):
+        parser.error("--manifest plus one of --bucket / --s3-bucket / --records is required (or use --self-test); "
+                     "a system package needs --manifest alone")
     if (args.s3_root or args.s3_region or args.s3_endpoint) and not args.s3_bucket:
         parser.error("--s3-root, --s3-region and --s3-endpoint need --s3-bucket")
     if args.s3_root and not args.s3_root.endswith('/'):
@@ -22248,10 +24255,18 @@ def main():
         sys.exit(EXIT_FAIL)
     version_error = (manifest_schema_version_error(manifest) or manifest_storage_layout_error(manifest)
                      or manifest_evidence_class_error(manifest) or manifest_content_error(manifest)
-                     or manifest_retirements_error(manifest))
+                     or manifest_retirements_error(manifest) or manifest_v2_error(manifest))
     if version_error:
         print(f"ERROR: {version_error}", file=sys.stderr)
         finish(EXIT_CANNOT_EVALUATE)
+    if manifest.get('kind') == MANIFEST_KIND_SYSTEM:
+        if args.receipt:
+            print("ERROR: --receipt describes one chain; a system package writes no receipt. Verify each chain "
+                  "pack under scopes/ on its own for one.", file=sys.stderr)
+            sys.exit(EXIT_CANNOT_EVALUATE)
+        sys.exit(verify_system_package(manifest_path, manifest, args, attestation_pins, chain_keys))
+    if manifest.get('schema_version') == MANIFEST_V2:
+        print(chain_scope_line(manifest))
     if evidence_class_suffix(manifest):
         print(f"EVIDENCE CLASS: {manifest['evidence_class']} ({EVIDENCE_CLASSES[manifest['evidence_class']]}).")
     # What the pack claims to hold; anchors are judged against it.
@@ -22291,7 +24306,8 @@ def main():
     # A manifest signed by the gateway evidence key is judged
     # after the walk, under the keys the attestations (or the reader) name.
     gateway_signed = is_evidence_signed(manifest)
-    evidence_keys = load_evidence_keys(manifest_path.parent, attestation_pins, chain_keys)
+    evidence_keys = load_evidence_keys(manifest_path.parent, attestation_pins, chain_keys,
+                                       keys_dir=args.evidence_keys)
     if gateway_signed:
         signature_status = UNSIGNED
     else:

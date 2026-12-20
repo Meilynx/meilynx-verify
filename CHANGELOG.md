@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.25.0 (2026-12-20)
+
+- `verify-pack.py` from meilynx-proxy `main` (`23bb3169`), byte-identical.
+  It also carries a change to content-stripped packs made after 0.24.0.
+- New record version `v2`, manifest version `2.0`, exit code `5`,
+  capabilities `evidence-format-v2` and `system-package-v1`, and the flag
+  `--evidence-keys DIR`.
+- **Evidence format v2** (SPEC §13.1). A v2 record wraps a record of an
+  earlier version with who it is attributed to (an AI system and its scope,
+  a route not bound yet, a connection, or the sealer). Its hash is taken over
+  the inner record's own hash and version and over those claims, and its
+  chain starts at a genesis that names its run and chain. Records of every
+  earlier version (v1 to v1.28) verify as before, and a project id in an
+  earlier record, manifest, signed head or attestation reads as its scope id.
+  Chain heads of format v3 and key attestations of version 2 (per cell) are
+  read beside the earlier ones.
+- **Manifest 2.0 of kind `chain`** (SPEC §13.2). One chain of one scope,
+  named in a `chain` object that must agree with the chain id. A v2 chain
+  holds only v2 records carrying its own claims; a v1 chain holds none.
+- **AI system packages: manifest 2.0 of kind `system`** (SPEC §13.3 to
+  §13.5). One AI system's evidence for a period: a chain pack per scope, each
+  run's signed registry roots and VRF-placed key proofs, and the control
+  plane's signed system manifests, coverage statements and bindings, with
+  the transitions that bound a route to the system. The verifier checks every
+  chain pack, then that the package is complete. Pass the manifest alone; a
+  system package writes no receipt.
+- **Exit 5, uncovered records** (SPEC §13.6). Records past the last anchored
+  root of a run that is not final are listed as `UNCOVERED`: verified, not
+  proven complete. Never a pass. `1`, `2` and `4` outrank it; it outranks
+  `3`, and `--allow-unsigned` does not turn it into `0`.
+- **Content-stripped packs carry no free text** (SPEC §6.6, §10). The
+  removed set grows from nine fields to seventeen: `findings`,
+  `mcp_event.finding_summary`, `policy_reason`, `route_reason`, `workflow`,
+  `feature`, `trace_id` and `content.provenance` join the nine. None is in
+  any preimage, and the sealed digests of the findings and the provenance
+  list stay inside the hash, so every record still verifies. A value a
+  caller sets that is sealed inside the hash stays only inside its closed
+  class; a record with one outside it ships as a stub with the new reason
+  `sealed_caller_text`. A stripped record that still carries a removed field
+  or a sealed value outside its class, and a 1.5 pack made under the
+  nine-field set, are cannot evaluate (exit 2). On a stripped pack the
+  customer-conditions verdict reads exceptions only from the sealed
+  evaluation trace and says so in a `NOTE` line.
+- The unknown-manifest-version anchor case moves to `3.0`, now that `2.0` is
+  known.
+- `--self-test`: 351 assertions pass, including 32f, 32j, 33c, 35c, 42d and
+  49a to 49g.
+- The witness receipt example bumped to 0.25.0.
+
 ## 0.24.0 (2026-12-16)
 
 - `verify-pack.py` from meilynx-proxy `main` (`bc348705`), byte-identical.
