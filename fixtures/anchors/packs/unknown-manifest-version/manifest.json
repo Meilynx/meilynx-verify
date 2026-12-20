@@ -96,7 +96,7 @@
   "pack_id": "00000000-0000-0000-0000-000000002758",
   "prefix": "audit/chain_tnt_fixture_run_a/",
   "records_checked": 5,
-  "schema_version": "2.0",
+  "schema_version": "3.0",
   "signing_deferred": true,
   "substrate_name": "Anchor fixture substrate",
   "to_sequence": 4,

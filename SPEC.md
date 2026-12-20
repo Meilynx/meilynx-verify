@@ -5,17 +5,17 @@ enough that a verifier can be written from it without reading Meilynx code.
 `verify-pack.py` in this repository is one such verifier; its `--self-test`
 pins the values below against fixture hashes.
 
-Status: describes chain records with `schema_version` v1 through v1.28, the
-per-record and segment storage layouts, pack manifest `schema_version` 1.0
-through 1.6, the control-plane chain a 1.3 manifest carries, the per-tenant
+Status: describes chain records with `schema_version` v1 through v1.28 and
+v2, the per-record and segment storage layouts, pack manifest
+`schema_version` 1.0 through 1.6 and 2.0, the control-plane chain a 1.3 manifest carries, the per-tenant
 pack signature, the local-chain and restored-backup evidence classes
 (§6.5), the manifest's coverage claim (§6.7) and list of evidence modes
 (§6.8), the retirements ledger of a 1.6 manifest (§6.11), the manifest's
 source section (§6.12), the signed retention policy a retirement names
 (§6.13), the export copy a pack can be checked against (§9), the
-customer-conditions verdict (§10), record signatures (§11) and the gateway
-evidence key (§12), as read by `verify-pack.py` from meilynx-proxy commit
-`9e933c2a` (2026-11-27). A chain written before the
+customer-conditions verdict (§10), record signatures (§11), the gateway
+evidence key (§12) and evidence format v2 with its chain packs and AI system
+packages (§13), as read by `verify-pack.py` 0.25.0. A chain written before the
 segment rollout is per-record, and its packs carry manifest 1.0 or 1.1.
 
 ## 1. Records
@@ -138,6 +138,9 @@ record[0].previous_hash  == genesis_hash
 record[n].previous_hash  == record[n-1].event_hash       for n ≥ 1
 record[n].event_hash     == SHA-256(preimage(record[n])) for all n
 ```
+
+A chain of v2 records starts at its own genesis and hashes through the
+attribution envelope (§13.1).
 
 A verifier walks the records in sequence order, recomputes each
 `event_hash`, checks it against the stored value, and checks the stored
@@ -1135,11 +1138,14 @@ useful for a from-scratch implementation:
 ## 6. Pack manifest
 
 `manifest.json` (schema_version `"1.0"` through `"1.6"`) describes one
-verification window of one chain:
+verification window of one chain. Manifest 2.0 (§13.2, §13.3) names the chain
+and its scope, or describes an AI system package:
 
 ```json
 {
-  "schema_version": "1.0" | "1.1" | "1.2" | "1.3" | "1.4" | "1.5" | "1.6",
+  "schema_version": "1.0" | "1.1" | "1.2" | "1.3" | "1.4" | "1.5" | "1.6" | "2.0",
+  "kind": "chain" | "system",                          … present on 2.0 only, §13.2, §13.3 …
+  "chain": { … },                                     … present on 2.0 of kind chain only, §13.2 …
   "pack_id": "<uuid>",
   "window": "A" | "B",
   "signing_deferred": true | false,
@@ -1529,19 +1535,43 @@ is cannot evaluate (exit 2) on the class.
 
 ### 6.6 Content-stripped packs (manifest 1.5)
 
-A 1.5 manifest describes a pack whose records carry no captured content and
-no personal data, for a reader who is entitled to the evidence but not to
-the content. Inside the signed bytes it says `content: "stripped"` and lists
-`removed_fields`, which must be exactly this set (a dotted name is a member
-of a nested object):
+A 1.5 manifest describes a pack whose records carry no captured content, no
+personal data and no free text, for a reader who is entitled to the evidence
+but not to the content. Inside the signed bytes it says `content: "stripped"`
+and lists `removed_fields`, which must be exactly this set (a dotted name is
+a member of a nested object):
 
-`customer_id`, `end_user_id`, `identity.asserted`, `messages`,
-`raw_request`, `raw_response`, `response_text`, `tags_json`, `tool_calls`.
+`content.provenance`, `customer_id`, `end_user_id`, `feature`, `findings`,
+`identity.asserted`, `mcp_event.finding_summary`, `messages`,
+`policy_reason`, `raw_request`, `raw_response`, `response_text`,
+`route_reason`, `tags_json`, `tool_calls`, `trace_id`, `workflow`.
+
+From 0.25.0 the set holds seventeen fields. A 1.5 pack made under the
+earlier nine-field set (`customer_id`, `end_user_id`, `identity.asserted`,
+`messages`, `raw_request`, `raw_response`, `response_text`, `tags_json`,
+`tool_calls`) is cannot evaluate (exit 2).
+
+Some values a caller or an author sets are sealed inside a record's hash and
+cannot be removed. A stripped record keeps each only when it falls inside the
+field's closed class; `null` and the empty string always pass:
+
+| Field | Class |
+|---|---|
+| `request_id`, `join_context.correlation_id`, `join_context.session_id` | an opaque id: a UUID (optionally after `probe-` or `control-probe-`), `pr_` and 32 hex characters, or 16 to 64 hex characters that are not all digits |
+| `join_context.agent_name`, `mcp_event.tool_name`, `mcp_event.jsonrpc_id` | none: any value is outside the class |
+| `mcp_event.traceparent` | a W3C traceparent: four lowercase hex parts of 2, 32, 16 and 2 characters |
+| `mcp_event.reason` | a rule reference: one of `RULE_REFERENCE_LITERALS`, or `<family>:<rule id>` with a family from `RULE_REFERENCE_FAMILIES` (both in `verify-pack.py`) and a rule id of 1 to 256 of `[A-Za-z0-9_.-]` starting with neither `.` nor `-` |
+| `compliance_record.external_type` | a gateway record type: `connector_state` |
+
+A record holding a value outside its class ships as a stub with the reason
+`sealed_caller_text`.
 
 None of these fields is in any record version's preimage, so every record
 still recomputes to its stored hash; a record that sealed its content is
 checked against the digests it sealed (§4.4, §4.5, §4.6), not against the
-removed content. A record that cannot be stripped and still verify, because
+removed content. The findings and a v1.25 record's context provenance list
+are removed with their sealed digests kept: the walk recomputes the hash
+that covers them, and that is all a stripped pack shows of them. A record that cannot be stripped and still verify, because
 its hash or a sealed digest covers a personal identifier
 (`auth_session.user_email`), ships as a **hash-only stub**: a JSON object
 holding exactly `sequence_number`, `event_hash`, `previous_hash` and
@@ -1553,8 +1583,8 @@ holding exactly `sequence_number`, `event_hash`, `previous_hash` and
 ]
 ```
 
-`reason` is one of `sealed_personal_identifier`, `email_address` or
-`unreadable_record`; `field` names the field that forced the stub. The list,
+`reason` is one of `sealed_personal_identifier`, `email_address`,
+`sealed_caller_text` or `unreadable_record`; `field` names the field that forced the stub. The list,
 when present, is non-empty, in ascending sequence order with no repeat, and
 names only sequences in `events[]`.
 
@@ -1564,7 +1594,7 @@ names only sequences in `events[]`.
 |---|---|
 | `content` is not `stripped`, `removed_fields` is not exactly the set above, `stubs` is malformed or names an unknown reason, or any of the three keys appears on a manifest other than 1.5 | Cannot evaluate (exit 2) |
 | The pack is read with `--bucket` or `--s3-bucket` | Cannot evaluate (exit 2): the bucket holds the full records, which are not what the manifest describes |
-| A record (or stub) still carries a removed field, or a non-null `auth_session.user_email` | Cannot evaluate (exit 2) at that sequence, after the walk; a chain failure outranks it |
+| A record (or stub) still carries a removed field, a non-null `auth_session.user_email`, or a sealed value outside its class | Cannot evaluate (exit 2) at that sequence, after the walk; a chain failure outranks it |
 | A stub holds a member other than the four, lacks one, names another sequence, or its `event_hash` differs from the entry's `stored_event_hash` or `recomputed_event_hash` (on a signed pack the entry must carry `recomputed_event_hash`) | Fail (exit 1) at that sequence |
 | A stub's `previous_hash` does not link to the record before it, or the record after it does not link to the stub's `event_hash` | Fail (exit 1): chain break |
 | A stub whose `reason` is `unreadable_record` | Fail (exit 1): the stub stands for a record that does not parse, and nothing attests its hash |
@@ -2514,6 +2544,11 @@ hashed); the trace's `outcomes.deciding_rule_id` (bound by
 hex>.…`) is not an instance: a hold it raised that a person released is the
 condition working.
 
+On a content-stripped pack (§6.6) the findings and MCP finding summaries are
+removed, so only decisions in the sealed evaluation trace are read for
+exceptions, and a `NOTE` line says that zero exceptions does not show that no
+finding named an instance.
+
 The verdict line is `conditions: set <HEX> accepted at seq N; M of T records
 in the window sealed under a governance version carrying it; E exceptions;
 compiled by the holder's control plane`. The last clause is what the pack
@@ -2648,6 +2683,277 @@ and the key in force there; otherwise the pack fails. A verified signed head
 after the last record of a `chain_to_head` pack is coverage not established
 (exit 4, §6.7), as an anchor is.
 
+A v2 chain's heads are signed in format v3, and its keys are attested by
+version-2 attestations, per cell (§13.1).
+
 A signature shows which gateway key signed. It does not show who held the
 key, or that no record is missing. `gateway-evidence-key-v1` in
 `VERIFIER_CAPABILITIES` declares these checks.
+
+## 13. Evidence format v2 (manifest 2.0)
+
+Format v2 attributes each record to what it was sealed for, and lets one AI
+system's evidence for a period be checked for completeness. It adds a record
+version, a chain-head format, an attestation version and manifest 2.0.
+Records of every earlier version (§4) keep their hashes and verify as before.
+A `project_id` in an earlier record, manifest, signed head or attestation is
+read as that chain's **scope id**. `evidence-format-v2` and
+`system-package-v1` in `VERIFIER_CAPABILITIES` declare the checks below.
+
+### 13.1 The v2 record
+
+A v2 record is the flat record of its inner version (`v1` to the newest
+v1.x) with three changes: `schema_version` is `"v2"`, `inner_schema_version`
+names the inner version, and `attribution` holds the claims below.
+`sequence_number`, `previous_hash` and `event_hash` stay where they are.
+
+| Claim | Required | Meaning |
+|---|---|---|
+| `run_id` | yes | The sealer's run |
+| `chain_id` | yes | The chain the record is on (grammar below) |
+| `org_id`, `cell_id`, `environment` | yes | The organization, the cell that sealed it and its environment |
+| `sealer_kind`, `sealer_id` | yes | `gateway` or `collector`, and which one |
+| `attribution_state` | yes | `bound`, `draft`, `unbound`, `connection` or `sealer` |
+| `scope_id`, `ai_system_id` | optional | The AI system and its scope |
+| `route_id`, `route_epoch` | optional | A route not bound to an AI system yet, and its epoch |
+| `connection_id` | optional | The connection a collector read |
+
+Each state requires and forbids claims:
+
+| `attribution_state` | Requires | Forbids |
+|---|---|---|
+| `bound`, `draft` | `scope_id`, `ai_system_id` | |
+| `unbound` | `route_id`, `route_epoch` | `scope_id`, `ai_system_id` |
+| `connection` | `connection_id` | `scope_id`, `ai_system_id`, `route_id`, `route_epoch` |
+| `sealer` | | every optional claim |
+
+A present claim is a non-empty string; `route_epoch` is decimal with no
+leading zero and at most 10 digits. An unknown member, state or sealer kind
+is refused.
+
+**Chain ids.** ASCII, at most 128 bytes. Ids are 1 to 64 of
+`[A-Za-z0-9_-]`; epochs are decimal as above.
+
+| Chain id | Holds | Registry key (§13.4) |
+|---|---|---|
+| `s.{scope}.proxy` | a gateway's `bound` or `draft` records of that scope | `scope:{scope}` |
+| `r.{route}.{epoch}.proxy` | a gateway's `unbound` records of that route and epoch | `route:{route}:{epoch}` |
+| `c.{connection}.{scope}.{source}` | a collector's `bound` or `draft` records of both | `scope:{scope}` |
+| `c.{connection}.{source}` | a collector's `connection` records | `connection:{connection}` |
+| `e.{connection}.{endpoint}.{epoch}.{source}` | a collector's `unbound` records of that endpoint and epoch | `endpoint:{connection}:{endpoint}:{epoch}` |
+| `g.proxy`, `g.shadow` | the sealer's own records (`sealer`) | `sealer` |
+
+The chain id and the claims must say the same thing; a record whose claims
+contradict its chain id is refused. A v1 chain id never matches this
+grammar, so the id alone says which format a chain holds.
+
+**Hash.** The inner record hashes under its own version (§4), with
+`previous_hash` the previous v2 `event_hash`. Then:
+
+```
+lp(s)  = u32 little-endian byte length of UTF-8 s || UTF-8 s
+opt(s) = 0x00 when the claim is absent, else 0x01 || lp(s)
+
+event_hash = SHA-256("meilynx.audit.record.v2" 0x00
+                     || lp(inner_schema_version)
+                     || inner event hash as 64 lowercase hex characters
+                     || lp(run_id) || lp(chain_id) || lp(org_id) || lp(cell_id)
+                     || lp(sealer_kind) || lp(sealer_id) || lp(environment)
+                     || lp(attribution_state)
+                     || opt(scope_id) || opt(ai_system_id) || opt(route_id)
+                     || opt(route_epoch) || opt(connection_id))
+
+genesis_v2 = SHA-256("meilynx-genesis-v2" 0x00 || lp(run_id) || lp(chain_id))
+```
+
+A v2 chain's first record links to `genesis_v2` of its own run and chain
+(§2 otherwise applies unchanged). A v2 chain holds only v2 records, each
+carrying the chain's `run_id`, `chain_id`, `org_id`, `cell_id`,
+`sealer_kind`, `sealer_id` and `environment`; a v1 chain holds no v2 record.
+Either mismatch fails at that sequence (exit 1). The checks after the hash
+(content digests, kind payloads, signatures) read the inner record.
+
+**Signed heads (format v3).** A v2 chain's heads are signed as in §12, with
+`format` `meilynx.evidence.chain_head.v3`: required `environment`,
+`sealer_kind`, `sealer_id`, `run_id`, `chain_id`, `registry_key`,
+`hash_version` (`v2`) and `signed_at`; optional `org_id`, `cell_id`,
+`proxy_id` and the optional claims above; and `first_sequence`,
+`head_sequence`, `head_event_hash`, `key_fingerprint` and `key_seq`. The
+signature covers `"meilynx.evidence.chain_head.v3" 0x00` followed by the
+statement's RFC 8785 bytes. A head of the pack's own chain must name the
+claims the manifest's `chain` object states.
+
+**Attestations (version 2).** A version-2 attestation
+(`format_version` `gateway_evidence_key_attestation.v2`) is per cell and
+names no scope or chain: `org_id`, `cell_id`, `environment`, `sealer_kind`,
+`sealer_id`, optional `proxy_id`, `public_key_jwk`, `fingerprint`,
+`key_seq`, `not_before`, `supersedes`, `reason`, `issued_at` and, for
+`acknowledged_loss`, a `coverage_commitment`
+(`{"construction": "meilynx.attestation.coverage.v1", "depth": 16, "root":
+<hex>}`) in place of `first_sequences`. It is signed and pinned as in §12. A
+v2 chain's cell and sealer must be ones a version-2 attestation in the pack
+names. A chain pack credits none of a key's records below an acknowledged
+loss; a system package credits them through its runs' proofs.
+
+### 13.2 Manifest 2.0 of kind `chain`
+
+A manifest 2.0 carries `kind`, `"chain"` or `"system"`, and never a
+`project_id`. A manifest 2.0 of kind `chain` describes one chain of one
+scope, with the 1.6 members as in 1.6 plus a `chain` object:
+
+- for a v2 chain (`hash_version` `"v2"`): `run_id`, `chain_id`, `org_id`,
+  `cell_id`, `sealer_kind`, `sealer_id`, `environment`, `registry_key` (the
+  key the chain id gives, §13.1) and the optional claims the chain id binds
+  (`scope_id` for an `s.` chain, and so on), each equal to the chain id's
+  part;
+- for an earlier chain (`hash_version` `"v1"`): exactly `chain_id` (a v1
+  chain id) and `scope_id`.
+
+A v2 chain pack carries no `anchoring` section: its heads are anchored
+through its run's registry roots, which its system package carries (§13.4).
+The verifier prints a `CHAIN:` line naming the chain, its run, its sealer
+and what it is of. `hash_version` `"v2"` in a manifest before 2.0, or a
+`kind` or `chain` member in one, is cannot evaluate (exit 2), as is a
+`chain` object that does not match its chain id.
+
+### 13.3 Manifest 2.0 of kind `system`
+
+A system package holds one AI system's evidence for a period. Its manifest
+names `org_id`, `ai_system_id` and `period` (`{"from", "to"}`, UTC seconds
+`YYYY-MM-DDTHH:MM:SSZ`, `from` before `to`), and carries no `hash_version`,
+`chain`, `events` or `retirements`. Beside it:
+
+```
+scopes/<name>/manifest.json, records/, evidence-keys/     one chain pack each (§13.2)
+registry/<sealer_id>/<run_id>/roots/<registry_seq:020d>.json    signed registry roots
+registry/<sealer_id>/<run_id>/anchors/<registry_seq:020d>.json  anchor statements
+registry/<sealer_id>/<run_id>/proofs/<registry_seq:020d>.json   key proofs
+control-plane/system-manifests/*.json                    signed by the control plane
+control-plane/system-coverage/*.json
+control-plane/bindings/*.json
+transitions/*.json                                       signed by an evidence key
+evidence-keys/attestations.json                          version-2 attestations
+```
+
+Pass the manifest alone: `verify-pack.py --manifest <package>/manifest.json`,
+with `--attestation-key` (the cell's attestation key). `--records`,
+`--bucket`, `--s3-bucket` and `--evidence-keys` are refused, and a system
+package writes no receipt (`--receipt` is cannot evaluate; verify a chain
+pack on its own for one). Each chain pack under `scopes/` is verified as in
+§13.2; one that carries no `evidence-keys/` is read with the package's.
+
+**Control-plane statements** are envelopes of a `statement`, its optional
+`sha256`, a `key_id` and an ECDSA P-256 `signature` over SHA-256 of the
+statement's RFC 8785 bytes (64 bytes `r || s`, standard base64), under the
+pinned attestation key. One statement names another by the hex SHA-256 of
+its RFC 8785 bytes.
+
+- A **system manifest** (`meilynx.evidence.system_manifest.v1`) names the
+  organization, the AI system, a period (`from`, `to`), the system's
+  `scopes`, route `routes[].epochs`, collector `endpoints[].epochs` and
+  `merged` drafts, each with the `cells` (and intervals) that served it, a
+  `keys_sha256` over the sorted registry keys they give, the `bindings` it
+  covers and the `coverage` statements per cell and interval. A later one
+  may correct an earlier one (`supersedes`); the correction is the one
+  checked.
+- A **coverage statement** (`meilynx.evidence.system_coverage.v1`) names a
+  cell and interval, `established`, and either `others_hold_none: true` with
+  the `runs` that held the system's keys (each with its `first_root_sha256`,
+  `last_root_sha256` and whether it is `final`), or `established: false` with
+  a `reason`: `bucket_not_listable`, `run_without_checkable_root` or
+  `absence_proof_missing`.
+- A **binding** (`meilynx.evidence.binding.v1`) links a route or a draft to
+  the system (`kind` `bind` or `merge`) from `links_from`, recorded at
+  `bound_at`. Each side is a commitment
+  `SHA-256("meilynx.binding.side.v1" 0x00 || salt || lp(subject))`; the
+  envelope's `openings` give the salt and subject, and a package opens both
+  sides of every bind or merge it carries.
+
+**Transitions** (`meilynx.evidence.transition.v1`) record a chain moving
+when a route is bound. They are signed by the sealer's evidence key, as a
+signed head is, with `"meilynx.evidence.transition.v1" 0x00` before the
+RFC 8785 bytes; `transition_id` is
+`SHA-256("meilynx.transition.v1" 0x00 || binding sha256 || lp(route_id))`
+and `authority.binding_statement_sha256` names a binding in the package.
+
+### 13.4 The run registry
+
+Each run of a sealer keeps a registry: a sparse Merkle tree of depth 256
+(`meilynx.registry.smt.v1`) holding, per registry key, a value listing the
+chains of that key and their heads. The sealer's evidence key signs each
+root (`meilynx.evidence.registry_root.v1`: `environment`, `sealer_kind`,
+`sealer_id`, `run_id`, `registry_seq`, `previous`, `root`, `construction`,
+`vrf_suite`, `vrf_public_key`, `padded_total`, `final`, `anchored`,
+`computed_at`, `key_fingerprint`, `key_seq`). Each root names the one
+before it (`previous`, the SHA-256 of its statement; `null` for the first),
+the VRF key never changes within a run, and no root follows a `final` one.
+An `anchored` root has an anchor statement (`v` `meilynx.anchor.v2`) naming
+the sealer, the run and the root statement's SHA-256.
+
+A key's position comes from the run's VRF (RFC 9381
+ECVRF-EDWARDS25519-SHA512-TAI), so a reader can check one key without
+learning the others:
+
+```
+beta     = ECVRF_verify(vrf_public_key, "meilynx.registry.key.v1" 0x00 || key, vrf_proof)
+position = SHA-256("meilynx.registry.pos.v1" 0x00 || u64le(registry_seq) || beta)
+leaf     = SHA-256(0x00 || position || SHA-256("meilynx.registry.value.v1" 0x00 || JCS(value)))
+node     = SHA-256(0x01 || left || right)
+empty    = SHA-256("meilynx.registry.empty.v1")
+```
+
+A proof names its `key`, `registry_seq`, `vrf_proof` (80 bytes, lowercase
+hex), the `siblings` from the root down and a `terminal`: `leaf` (the key is
+present; `value` is a `meilynx.registry.leaf.v1` object naming the key and
+its `chains`, each with `chain_id`, `head` `{sequence, event_hash}`,
+optional `first_sequence` and `retired_through`), `empty`, or `other` (a
+different leaf on the key's path, by `position` and `value_hash`), both
+proving the key absent. Bit `i` of the position, most significant first,
+picks the side at depth `i`. A proof whose deepest sibling is `empty` is
+not canonical and is refused.
+
+### 13.5 Completeness
+
+With the attestation key pinned, a system package is complete when:
+
+1. The current system manifests (after corrections) cover the package
+   period without overlap, each with a correct `keys_sha256` and spans
+   inside its period, and every binding they list is in the package.
+2. Their coverage statements match the system and tile every key's cells
+   and intervals. Every bind or merge reaching into a manifest's period is
+   listed by it, and the key it links is the manifest's; every transition's
+   chains are of keys the manifest serving that time lists.
+3. Every run a coverage statement lists is in the package, from its first
+   to its last root, with each root signed, linked and of that run, cell and
+   organization, and at least one anchored or final root.
+4. At every anchored or final root, every key of the system has a proof
+   (present or absent) that reaches the signed root.
+5. Every chain a present key lists is in the package once, walked to the
+   head the root lists (records before it are covered by a retirement, and
+   a chain retired through its head may be absent), and every v2 chain pack
+   is of one of the system's keys and of a listed run. A legacy (v1) chain
+   pack must be of one of the system's scopes; its completeness starts at
+   cutover, which the verifier prints.
+6. No chain holds records past the head the run's last anchored or final
+   root proves.
+
+| Finding | Verdict |
+|---|---|
+| A chain pack fails, a statement or proof does not verify, or rules 1 to 5 do not hold | Fail (exit 1) |
+| Records past the head a run's final root lists | Fail (exit 1) |
+| No attestation key pinned, or a chain pack or statement cannot be evaluated | Cannot evaluate (exit 2) |
+| A coverage statement with `established: false` | Coverage not established (exit 4) |
+| Records past the last anchored root of a run that is not final | Uncovered (exit 5): each span is listed as `UNCOVERED`, walked and verified, not proven complete |
+| A chain pack is unsigned | Exit 3, or 0 with `--allow-unsigned` |
+
+A pass prints `OK: the system package is complete for <from> to <to>: N
+chain pack(s) verified.`
+
+### 13.6 Exit 5
+
+Exit 5 (uncovered records) is returned by system packages only. Every
+record verified and the package is complete as far as the registry proves
+it, but some records were sealed after the last anchored root that proves
+their chain. It is never a pass. A failure (1), a cannot-evaluate (2) or a
+coverage-not-established (4) outranks it; it outranks unsigned (3), and
+`--allow-unsigned` does not turn it into 0.
