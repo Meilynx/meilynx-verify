@@ -15,7 +15,7 @@ source section (§6.12), the signed retention policy a retirement names
 (§6.13), the export copy a pack can be checked against (§9), the
 customer-conditions verdict (§10), record signatures (§11), the gateway
 evidence key (§12) and evidence format v2 with its chain packs and AI system
-packages (§13), as read by `verify-pack.py` 0.27.0. A chain written before the
+packages (§13), as read by `verify-pack.py` 0.29.0. A chain written before the
 segment rollout is per-record, and its packs carry manifest 1.0 or 1.1.
 
 ## 1. Records
@@ -2906,6 +2906,7 @@ names `org_id`, `ai_system_id` and `period` (`{"from", "to"}`, UTC seconds
 scopes/<name>/manifest.json, records/, evidence-keys/     one chain pack each (§13.2)
 registry/<sealer_id>/<run_id>/roots/<registry_seq:020d>.json    signed registry roots
 registry/<sealer_id>/<run_id>/anchors/<registry_seq:020d>.json  anchor statements
+registry/<sealer_id>/<run_id>/anchors/<registry_seq:020d>.<tsa_id>.tsr  timestamp tokens
 registry/<sealer_id>/<run_id>/proofs/<registry_seq:020d>.json   key proofs
 control-plane/system-manifests/*.json                    signed by the control plane
 control-plane/system-coverage/*.json
@@ -2938,9 +2939,17 @@ its RFC 8785 bytes.
 - A **coverage statement** (`meilynx.evidence.system_coverage.v1`) names a
   cell and interval, `established`, and either `others_hold_none: true` with
   the `runs` that held the system's keys (each with its `first_root_sha256`,
-  `last_root_sha256` and whether it is `final`), or `established: false` with
-  a `reason`: `bucket_not_listable`, `run_without_checkable_root` or
-  `absence_proof_missing`.
+  `last_root_sha256` and whether it is `final`) and a `basis`, or
+  `established: false` with a `reason`: `bucket_not_listable`,
+  `run_without_checkable_root`, `absence_proof_missing` or `report_mismatch`
+  (0.29.0).
+  The `basis` of an established statement is exactly two members: whose
+  listing of the cell's bucket it rests on, then `absence_proofs` (0.29.0).
+  The first is `gateway_reported` (the gateway's signed report of its own
+  bucket) or `control_plane_listed` (the control plane's own listing beside
+  that report). Any other basis fails (exit 1). The verifier prints the
+  listing in a line that starts `COVERAGE: cell`, and names the statement a
+  correction replaces (`supersedes`). Before 0.29.0 the basis was not read.
 - A **binding** (`meilynx.evidence.binding.v1`) links a route or a draft to
   the system (`kind` `bind` or `merge`) from `links_from`, recorded at
   `bound_at`. Each side is a commitment
@@ -2965,9 +2974,11 @@ chains of that key and their heads. The sealer's evidence key signs each
 root (`meilynx.evidence.registry_root.v1`: `environment`, `sealer_kind`,
 `sealer_id`, `run_id`, `registry_seq`, `previous`, `root`, `construction`,
 `vrf_suite`, `vrf_public_key`, `padded_total`, `final`, `anchored`,
-`computed_at`, `key_fingerprint`, `key_seq`). Each root names the one
-before it (`previous`, the SHA-256 of its statement; `null` for the first),
-the VRF key never changes within a run, and no root follows a `final` one.
+`computed_at`, `key_fingerprint`, `key_seq`). A run computes its roots on a
+fixed timer of 300 seconds, and `computed_at` is in UTC seconds. Each root
+names the one before it (`previous`, the SHA-256 of its statement; `null` for
+the first), the VRF key never changes within a run, and no root follows a
+`final` one.
 An `anchored` root has an anchor statement (`v` `meilynx.anchor.v2`) naming
 the sealer, the run and the root statement's SHA-256.
 
@@ -2986,13 +2997,17 @@ empty    = SHA-256("meilynx.registry.empty.v1")
 A proof names its `key`, `registry_seq`, `vrf_proof` (80 bytes, lowercase
 hex), the `siblings` from the root down and a `terminal`: `leaf` (the key is
 present; `value` is a `meilynx.registry.leaf.v1` object naming the key and
-its `chains`, each with `chain_id`, `head` `{sequence, event_hash}`,
-optional `first_sequence`, `retired_through` and `closed_by`, the transition
-that ended it; and the `transitions` its chains state), `empty`, or `other` (a
+its `chains`, each with `chain_id`, `opened_at`, `head` `{sequence,
+event_hash}`, optional `first_sequence`, `retired_through` (the last sequence
+a signed retirement reaches) and `closed_by`, the transition that ended it;
+and the `transitions` its chains state), `empty`, or `other` (a
 different leaf on the key's path, by `position` and `value_hash`), both
 proving the key absent. Bit `i` of the position, most significant first,
 picks the side at depth `i`. A proof whose deepest sibling is `empty` is
 not canonical and is refused.
+
+A registry only grows. A key a root lists is in every later root of the run,
+and so is each chain of it, live or retired.
 
 ### 13.5 Completeness
 
@@ -3008,16 +3023,48 @@ With the attestation key pinned, a system package is complete when:
 3. Every run a coverage statement lists is in the package, from its first
    to its last root, with each root signed, linked and of that run, cell and
    organization, and at least one anchored or final root.
-4. At every anchored or final root, every key of the system has a proof
-   (present or absent) that reaches the signed root.
-5. Every chain a present key lists is in the package once, walked to the
-   head the root lists (records before it are covered by a retirement, and
-   a chain retired through its head may be absent), and every v2 chain pack
-   is of one of the system's keys and of a listed run. A legacy (v1) chain
-   pack must be of one of the system's scopes; its completeness starts at
-   cutover, which the verifier prints.
-6. No chain holds records past the head the run's last anchored or final
-   root proves.
+4. Each key of the system is proven over the run's anchored and final roots,
+   taken in order (0.28.0; before, every such root needed a proof of every
+   key):
+   - from the first root that lists the key, every later one proves it
+     present and lists every chain an earlier one listed, live or retired. A
+     chain's head never goes back, and never changes its hash at the same
+     sequence;
+   - before that, the key's absence is proven at the roots inside its
+     interval: the time the system manifest gives the key in that cell. The
+     first root that needs a proof is the first at least 300 seconds after
+     the interval starts, or the first at or after it when the interval
+     starts where the manifest's period does. The last is the first of
+     those at or after the interval's end. A run whose first root is at or
+     after that end needs none. A `NO PROOF NEEDED` line names the roots that
+     hold no proof and need none;
+   - a chain listed for the first time did not open 300 seconds or more
+     before the anchored or final root ahead of that one, which would have
+     listed it. It opened at its `opened_at`, or at the time of its record at
+     sequence 0 when the package holds that record and it is earlier;
+   - every proof the package holds reaches the signed root, whether it was
+     needed or not.
+5. Every chain a present key lists is in the package once, and every head a
+   root lists for it is held: the chain pack holds that record with that
+   hash, or a verified retirement of the chain's records from the first one
+   covers it (0.28.0). At the last sequence a receipt covers, the listed hash
+   must be the `last_event_hash` the receipt sealed; inside the span it is
+   compared with nothing. A `RETIRED` line says which of the two it was.
+   Records before the pack's first are covered by a retirement, and a chain
+   retired through its head may be absent. Every v2 chain pack is of one of
+   the system's keys and of a listed run. A legacy (v1) chain pack must be of
+   one of the system's scopes; its completeness starts at cutover, which the
+   verifier prints.
+6. Nothing lies past what the run's last anchored or final root proves:
+   - after a `final` root, a chain holds only retirement receipts past the
+     head that root lists (0.28.0; before, those failed too). A
+     `RETIRED LATER` line names them;
+   - a run that is not final has an anchored root as late as the end of the
+     time its system manifests give the system in that cell, within the
+     period (0.28.0);
+   - in a run that is not final, no record past the last listed head is
+     stamped before the end of the period. A record stamped at or after it is
+     named in an `AFTER THE PERIOD` line and changes no verdict (0.28.0).
 7. The chains fit together (0.27.0):
    - a `continue` binding is signed by the pinned attestation key, and the v1
      head it names is the record at that sequence of the v1 chain. Records
@@ -3037,24 +3084,39 @@ With the attestation key pinned, a system package is complete when:
 
    A head in a chain the package does not hold is not compared, and the
    `CONTINUES`, `FOLLOWS` or `TRANSITION` line says so.
+8. Every timestamp token beside the anchor statement of a root that rule 4
+   reads verifies as in §6.1, with the imprint taken over the RFC 8785 bytes
+   of that anchor statement (0.28.0). The roots are the ones pinned for
+   `sigstore` and `globalsign-r45`, and those `--tsa-root ID=FILE` gives. A
+   `TIMESTAMPS` line counts the tokens that verified.
 
 | Finding | Verdict |
 |---|---|
-| A chain pack fails, a statement or proof does not verify, or rules 1 to 5 or rule 7 do not hold | Fail (exit 1) |
-| Records past the head a run's final root lists | Fail (exit 1) |
+| A chain pack fails, a statement or proof does not verify, or rules 1 to 5 or rule 7 do not hold, except for the missing proof below | Fail (exit 1) |
+| Records other than retirement receipts past the head a run's final root lists | Fail (exit 1) |
+| A timestamp token that does not verify, or that is over another statement | Fail (exit 1) |
 | No attestation key pinned, or a chain pack or statement cannot be evaluated | Cannot evaluate (exit 2) |
+| A timestamp token from a witness with no trust root, or one that cannot be parsed | Cannot evaluate (exit 2) |
 | A coverage statement with `established: false` | Coverage not established (exit 4) |
-| Records past the last anchored root of a run that is not final | Uncovered (exit 5): each span is listed as `UNCOVERED`, walked and verified, not proven complete |
+| No proof of a key at a root where rule 4 needs its absence proven | Coverage not established (exit 4): `COVERAGE NOT ESTABLISHED` names the run, the key and the roots |
+| Records past the last anchored root of a run that is not final, stamped before the end of the period | Uncovered (exit 5): each span is listed as `UNCOVERED`, walked and verified, not proven complete |
+| A run that is not final whose last anchored root is before the end rule 6 names | Uncovered (exit 5): an `UNCOVERED run` line gives the time nothing proves |
+| An anchored root with no timestamp token beside its anchor statement | No change: a `NOT TIMESTAMPED` line names it. Only the gateway's own clock says when it was signed |
+| A root that claims a time more than 5 minutes after the token over it | No change: a NOTICE names it |
 | A chain pack is unsigned | Exit 3, or 0 with `--allow-unsigned` |
 
-A pass prints `OK: the system package is complete for <from> to <to>: N
-chain pack(s) verified.`
+A pass prints `OK: the system package is complete as presented and signed,
+<from> to <to>: N chain pack(s) verified.` (0.29.0; before, `OK: the system
+package is complete for <from> to <to>: N chain pack(s) verified.`)
 
 ### 13.6 Exit 5
 
 Exit 5 (uncovered records) is returned by system packages only. Every
 record verified and the package is complete as far as the registry proves
 it, but some records were sealed after the last anchored root that proves
-their chain. It is never a pass. A failure (1), a cannot-evaluate (2) or a
-coverage-not-established (4) outranks it; it outranks unsigned (3), and
-`--allow-unsigned` does not turn it into 0.
+their chain, or a run that is not final has no anchored root as late as the
+end rule 6 names (0.28.0). Records removed from the end of a chain leave no
+other trace, so the second case is reported even when the package holds no
+record past that root. It is never a pass. A failure (1), a cannot-evaluate
+(2) or a coverage-not-established (4) outranks it; it outranks unsigned (3),
+and `--allow-unsigned` does not turn it into 0.

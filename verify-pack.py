@@ -239,7 +239,12 @@ Evidence format v2 (manifest 2.0):
     The verifier checks every chain pack, then that the package is complete:
     every chain the registry proves for the system's keys is present and
     walked to the head the registry lists, and no chain of another system is
-    counted. Where a chain says a route was bound or moved, or a draft system
+    counted. From the first root that lists a key, every later one must prove
+    it; before that, its absence is proven at the roots inside the key's
+    interval in the system manifest. The timestamp tokens beside the
+    registry's anchors are checked too (--tsa-root for a witness that is not
+    pinned here), and an anchor without one is named.
+    Where a chain says a route was bound or moved, or a draft system
     merged into this one, the verifier checks the statement against the
     binding the control plane signed and against the chain it names. Records
     past what an anchored root proves are reported as uncovered (exit 5).
@@ -339,11 +344,15 @@ Exit codes (the same in --bucket and --records mode; when several apply,
        tampering verdict: get a pack that runs through N. --allow-unsigned
        does not turn it into 0. A system package also exits 4 when the
        control plane recorded that it could not establish which runs held
-       one of the system's keys for part of the period.
+       one of the system's keys for part of the period, or when a run holds
+       no proof of a key at an anchored or final root inside that key's
+       interval.
     5  uncovered records (system packages only): every record verified and
        the package is complete as far as the registry proves it, but some
        records were sealed after the last anchored root that proves their
-       chain. They are listed and are not proven complete. Never a pass.
+       chain, or a run that is not over has no anchored root as late as the
+       end of the period, so what it sealed after its last one is not shown.
+       Both are listed and are not proven complete. Never a pass.
        A failure, a cannot-evaluate or a coverage-not-established outranks
        it; it outranks unsigned.
 
@@ -14394,11 +14403,21 @@ def required_coverage_status(manifest, require_through):
 # Since 0.27.0 the transitions a v2 chain states (a route bound or moved, a
 # draft system merged) are checked: their signature, the heads they name, the
 # binding that authorizes them, and what the registry lists of them.
+# Since 0.28.0 a system package proves a key at every anchored and final root
+# from the first that lists it, and its absence at those inside its interval
+# in the system manifest, where a package without a proof at every such root
+# was refused before. A retirement sealed after a run's final root is
+# accepted, the time after a live run's last anchored root is reported as
+# uncovered, and the timestamp tokens beside the registry's anchors are
+# checked against the same witness roots as a chain's.
+# Since 0.29.0 an established coverage statement names whose listing of the
+# bucket it rests on, a gateway's signed report or the control plane's own
+# listing, and the verifier prints it. The reason `report_mismatch` is read.
 #
 # --receipt FILE writes what the run concluded as a content-free JSON
 # receipt (`meilynx.verification_receipt.v1`, RFC 8785 bytes).
 
-VERIFIER_VERSION = "0.27.0"
+VERIFIER_VERSION = "0.29.0"
 WITNESS_MANIFEST_FORMAT = "meilynx.witness_manifest.v1"
 WITNESS_MANIFEST_NAME = "witness-manifest.json"
 WITNESS_SIGNATURE_DOMAIN = WITNESS_MANIFEST_FORMAT.encode("ascii") + b"\x00"
@@ -23176,10 +23195,13 @@ def retention_policy_self_test():
 # The control plane's system manifest says which keys belong to the system,
 # its coverage statements say which runs held them, the runs' signed roots
 # fix one value per key through a VRF-placed sparse Merkle proof, and every
-# chain a value lists must be in the package, walked to its listed head.
-# Records past what an anchored root proves are reported as uncovered (exit
-# 5), never as a pass; a coverage statement the control plane could not
-# establish is reported as coverage not established (exit 4).
+# chain a value lists must be in the package, walked to its listed head or
+# retired through it. A key once listed is in every later root; before that,
+# its absence is proven at the roots inside its interval in the system
+# manifest. Records past what an anchored root proves, and the time after a
+# live run's last one, are reported as uncovered (exit 5), never as a pass; a
+# coverage statement the control plane could not establish, and a proof that
+# is owed and missing, are reported as coverage not established (exit 4).
 # ---------------------------------------------------------------------------
 
 EXIT_UNCOVERED = 5
@@ -23201,9 +23223,19 @@ REGISTRY_POSITION_DOMAIN = b'meilynx.registry.pos.v1\x00'
 REGISTRY_VALUE_DOMAIN = b'meilynx.registry.value.v1\x00'
 REGISTRY_EMPTY = hashlib.sha256(b'meilynx.registry.empty.v1').digest()
 REGISTRY_DEPTH = 256
+# Roots are computed on a fixed timer of this many seconds.
+REGISTRY_SLOT_SECONDS = 300
 BINDING_SIDE_DOMAIN = b'meilynx.binding.side.v1\x00'
 TRANSITION_ID_DOMAIN = b'meilynx.transition.v1\x00'
-COVERAGE_NOT_ESTABLISHED_REASONS = ('bucket_not_listable', 'run_without_checkable_root', 'absence_proof_missing')
+COVERAGE_NOT_ESTABLISHED_REASONS = ('bucket_not_listable', 'run_without_checkable_root', 'absence_proof_missing',
+                                    'report_mismatch')
+# Whose listing of the cell's bucket a coverage statement rests on. The
+# verifier prints it: a gateway's report of its own bucket and the control
+# plane's own listing are not the same evidence.
+COVERAGE_LISTING_BASES = {
+    'gateway_reported': "the gateway's signed report of its own bucket",
+    'control_plane_listed': "the control plane's own listing of the bucket and the gateway's signed report",
+}
 REGISTRY_ROOT_FIELDS = ('format', 'environment', 'sealer_kind', 'sealer_id', 'run_id', 'registry_seq', 'previous',
                         'root', 'construction', 'vrf_suite', 'vrf_public_key', 'padded_total', 'final', 'anchored',
                         'computed_at', 'key_fingerprint', 'key_seq')
@@ -23384,7 +23416,8 @@ def _is_utc_second(text):
 
 def _interval(obj):
     """(from, to) of an object whose from < to are UTC seconds, else None."""
-    if not isinstance(obj, dict) or not (_is_utc_second(obj.get('from')) and _is_utc_second(obj.get('to'))):
+    if not isinstance(obj, dict) or not all(_is_utc_second(obj.get(k)) and _utc_instant(obj[k])
+                                            for k in ('from', 'to')):
         return None
     return (obj['from'], obj['to']) if obj['from'] < obj['to'] else None
 
@@ -24410,7 +24443,8 @@ def load_run(pkg, keys, sealer_kind, sealer_id, run_id, cell_id):
             continue
         if (st['construction'] != REGISTRY_CONSTRUCTION or st['vrf_suite'] != REGISTRY_VRF_SUITE
                 or _hex32(st['root']) is None or _hex32(st['vrf_public_key']) is None
-                or not isinstance(st['final'], bool) or not isinstance(st['anchored'], bool)):
+                or not isinstance(st['final'], bool) or not isinstance(st['anchored'], bool)
+                or not _is_utc_second(st['computed_at']) or _utc_instant(st['computed_at']) is None):
             pkg.fail(f'{rel}: the root statement is not a {REGISTRY_CONSTRUCTION} root this verifier reads')
             continue
         roots[seq] = {'rel': rel, 'statement': st, 'sha': statement_sha256(st)}
@@ -24427,7 +24461,16 @@ def load_run(pkg, keys, sealer_kind, sealer_id, run_id, cell_id):
     return roots
 
 
-def check_runs(pkg, keys, current, packs):
+def coverage_basis_problem(basis):
+    """Why an established coverage statement's basis is not one this verifier
+    reads: it names whose listing it rests on, and the absence proofs."""
+    if (not isinstance(basis, list) or len(basis) != 2 or basis[1] != 'absence_proofs'
+            or not isinstance(basis[0], str) or basis[0] not in COVERAGE_LISTING_BASES):
+        return f'its basis {basis!r} does not name whose listing of the bucket it rests on and the absence proofs'
+    return None
+
+
+def check_runs(pkg, keys, current, packs, tsa_roots):
     """Rules 2 to 6 over every run a coverage statement lists."""
     by_chain = {}
     for pack in packs:
@@ -24437,7 +24480,6 @@ def check_runs(pkg, keys, current, packs):
         if len(found) > 1:
             pkg.fail(f"chain {chain_key[0]} of run {chain_key[1]} is in the package more than once "
                      f"({', '.join(p['label'] for p in found)})")
-    proven = {}  # (chain_id, run_id) -> highest head sequence an anchored or final root proves
     listed_runs, unestablished_cells = {}, set()
     for m in current:
         for rel, cov, interval in m['coverage']:
@@ -24453,6 +24495,15 @@ def check_runs(pkg, keys, current, packs):
                 continue
             if cov.get('others_hold_none') is not True:
                 pkg.fail(f'{rel}: does not state that no other run held a chain of the system\'s keys')
+            problem = coverage_basis_problem(cov.get('basis'))
+            if problem:
+                pkg.fail(f'{rel}: {problem}')
+            else:
+                corrects = cov.get('supersedes')
+                pkg.notes.append(
+                    f"COVERAGE: cell {cov['cell_id']} from {interval[0]} to {interval[1]} rests on "
+                    f"{COVERAGE_LISTING_BASES[cov['basis'][0]]}, as presented and signed, and on absence proofs"
+                    + (f"; it corrects coverage statement {str(corrects)[:16]}..." if corrects else ''))
             runs = cov.get('runs') if isinstance(cov.get('runs'), list) else []
             for run in runs:
                 ident = tuple(run.get(k) if isinstance(run, dict) else None
@@ -24460,7 +24511,7 @@ def check_runs(pkg, keys, current, packs):
                 if not all(isinstance(x, str) and x for x in ident):
                     pkg.fail(f'{rel}: lists a run without its sealer and run id')
                     continue
-                listed_runs.setdefault(ident, []).append((rel, cov, interval, run, m['keys']))
+                listed_runs.setdefault(ident, []).append((rel, cov, interval, run, m))
     for (sealer_kind, sealer_id, run_id), listings in sorted(listed_runs.items()):
         cell_id = listings[0][1]['cell_id']
         roots = load_run(pkg, keys, sealer_kind, sealer_id, run_id, cell_id)
@@ -24481,8 +24532,8 @@ def check_runs(pkg, keys, current, packs):
             st = doc.get('statement') if isinstance(doc, dict) else None
             if isinstance(st, dict) and _is_count(st.get('registry_seq')):
                 anchors[st['registry_seq']] = (rel, st)
-        checked, newest_proving, run_keys, period_end = set(), None, set(), None
-        for rel, cov, interval, run, system_keys in listings:
+        proving, spans, windows = {}, [], []
+        for rel, cov, interval, run, m in listings:
             first, last = by_sha.get(run.get('first_root_sha256')), by_sha.get(run.get('last_root_sha256'))
             if first is None:
                 pkg.fail(f'{rel}: run {run_id} starts at root {str(run.get("first_root_sha256"))[:16]}..., which is '
@@ -24498,19 +24549,24 @@ def check_runs(pkg, keys, current, packs):
                 continue
             if run.get('final') is True and not roots[last]['statement']['final']:
                 pkg.fail(f'{rel}: says run {run_id} is final, but its root seq={last} is not its final root')
-            proving = [s for s in range(first, last + 1)
-                       if roots[s]['statement']['anchored'] or roots[s]['statement']['final']]
-            if not proving:
+            stated = {s: roots[s] for s in range(first, last + 1)
+                      if roots[s]['statement']['anchored'] or roots[s]['statement']['final']}
+            if not stated:
                 pkg.fail(f'{rel}: run {run_id} has no anchored or final root from seq={first} to seq={last}')
                 continue
-            for s in proving:
-                check_root_proofs(pkg, roots[s], anchors.get(s), proofs.get(s, {}), system_keys, sealer_id, run_id,
-                                  by_chain, proven, checked)
-            newest_proving = max(proving[-1], newest_proving if newest_proving is not None else -1)
-            run_keys |= system_keys
-            period_end = max(interval[1], period_end or interval[1])
-        if newest_proving is not None:
-            check_uncovered(pkg, roots[newest_proving], period_end, run_keys, run_id, by_chain, proven)
+            proving.update(stated)
+            for key, cell, lo, hi in m['spans']:
+                if cell == cell_id:
+                    spans.append((key, lo, hi, lo == m['period'][0]))
+                    windows.append((max(lo, interval[0], pkg.period[0]), min(hi, interval[1], pkg.period[1])))
+        if not proving:
+            continue
+        proving = [proving[s] for s in sorted(proving)]
+        run_keys = set().union(*(m['keys'] for *_, m in listings))
+        check_root_anchors(pkg, proving, anchors, (sealer_id, run_id), tsa_roots)
+        listed = check_run_keys(pkg, proving, proofs, run_keys, spans, roots[min(roots)], (cell_id, run_id), by_chain)
+        proven = check_listed_chains(pkg, listed, run_id, by_chain)
+        check_run_end(pkg, proving[-1], windows, run_keys, run_id, by_chain, proven)
     # Every v2 chain pack is a chain of one of the system's keys, held by a
     # run a coverage statement lists.
     all_keys = set().union(*(m['keys'] for m in current)) if current else set()
@@ -24526,110 +24582,340 @@ def check_runs(pkg, keys, current, packs):
                      f"package lists")
 
 
-def check_root_proofs(pkg, root, anchor, proofs, system_keys, sealer_id, run_id, by_chain, proven, checked):
-    """Rules 4 and 5 at one anchored or final root: a proof of every key of
-    the system, and every chain a present key lists is in the package,
-    walked to the head the root lists. `checked` holds the (root, key) pairs
-    already judged, for a run two coverage statements list."""
-    st, seq = root['statement'], root['statement']['registry_seq']
-    if st['anchored'] and (seq, None) not in checked:
-        checked.add((seq, None))
-        if anchor is None:
+def _roots_text(seqs):
+    return f"root{'s' if len(seqs) > 1 else ''} {', '.join(f'seq={s}' for s in seqs)}"
+
+
+def check_root_anchors(pkg, proving, anchors, run, tsa_roots):
+    """Each anchored root has an anchor statement that commits to it, and
+    every timestamp token stored beside that statement is over it. A root
+    without a token is named: nothing but the gateway says when it was
+    signed."""
+    sealer_id, run_id = run
+    folder = pkg.root / SYSTEM_REGISTRY_DIR / sealer_id / run_id / 'anchors'
+    tokens = {}
+    for name in sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []:
+        m = _ANCHOR_TOKEN_NAME.fullmatch(name)
+        if m:
+            tokens.setdefault(int(m.group(1)), []).append(m.group(2))
+    bare, stamped, late = [], [], []
+    for root in proving:
+        st, seq = root['statement'], root['statement']['registry_seq']
+        if not st['anchored']:
+            continue
+        if seq not in anchors:
             pkg.fail(f"{root['rel']}: an anchored root with no anchor statement")
-        else:
-            rel, a = anchor
-            if (a.get('v') != ANCHOR_V2_FORMAT or a.get('sealer_id') != sealer_id or a.get('run_id') != run_id
-                    or a.get('registry_root_statement_sha256') != root['sha']):
-                pkg.fail(f'{rel}: the anchor statement does not commit to root seq={seq}')
-    root_hash, vrf_public = bytes.fromhex(st['root']), bytes.fromhex(st['vrf_public_key'])
-    for key in sorted(system_keys):
-        if (seq, key) in checked:
             continue
-        checked.add((seq, key))
-        proof = proofs.get(key)
-        if proof is None:
-            pkg.fail(f"{root['rel']}: no proof of key {key} at root seq={seq}")
+        rel, a = anchors[seq]
+        if (a.get('v') != ANCHOR_V2_FORMAT or a.get('sealer_id') != sealer_id or a.get('run_id') != run_id
+                or a.get('registry_root_statement_sha256') != root['sha']):
+            pkg.fail(f'{rel}: the anchor statement does not commit to root seq={seq}')
             continue
-        value, problem = registry_proof_problem(root_hash, vrf_public, seq, proof)
-        if problem:
-            pkg.fail(f"{root['rel']}: the proof of key {key} at root seq={seq} is refused: {problem}")
-            continue
-        if value is None:
-            continue
-        chains = value.get('chains') if value.get('format') == REGISTRY_LEAF_FORMAT else None
-        if not isinstance(chains, list):
-            pkg.fail(f"{root['rel']}: the value of key {key} at root seq={seq} is not a {REGISTRY_LEAF_FORMAT} value")
-            continue
-        for entry in chains:
-            check_listed_chain(pkg, root, key, entry, run_id, by_chain, proven)
-        check_listed_transitions(pkg, root, key, value, run_id, by_chain)
+        if seq not in tokens:
+            bare.append(seq)
+        for tsa_id in tokens.pop(seq, []):
+            where = f"{SYSTEM_REGISTRY_DIR}/{sealer_id}/{run_id}/anchors/{seq:020d}.{tsa_id}.tsr"
+            if tsa_id not in tsa_roots:
+                pkg.cannot.append(f'CANNOT EVALUATE {where}: no trust root for this witness; '
+                                  f'pass --tsa-root {tsa_id}=FILE')
+                continue
+            try:
+                result = verify_tsa_token((folder / f'{seq:020d}.{tsa_id}.tsr').read_bytes(),
+                                          anchor_imprint(jcs_dumps(a).encode('utf-8')), tsa_roots[tsa_id])
+            except AnchorFailure as exc:
+                if exc.code == 'malformed':
+                    pkg.cannot.append(f'CANNOT EVALUATE {where}: the timestamp token cannot be parsed ({exc.detail})')
+                else:
+                    pkg.fail(f'{where}: the timestamp token is refused: {exc}')
+                continue
+            if result['root'].supplied:
+                notice = supplied_root_notice(tsa_id, result['root'])
+                if notice not in pkg.notes:
+                    pkg.notes.append(notice)
+            stamped.append(seq)
+            if _rfc3339_to_epoch(st['computed_at']) > result['gen_time'] + ANCHOR_CLOCK_TOLERANCE_SECONDS:
+                late.append(seq)
+    if stamped:
+        pkg.notes.append(f"TIMESTAMPS run {run_id}: {len(stamped)} token(s) verified, over "
+                         f"{_roots_text(sorted(set(stamped)))}")
+    if bare:
+        pkg.notes.append(f"NOT TIMESTAMPED run {run_id}: no timestamp token beside the anchor of {_roots_text(bare)}: "
+                         f"nothing but the gateway's own clock says when they were signed")
+    if late:
+        pkg.notes.append(f"NOTICE run {run_id}: {_roots_text(sorted(set(late)))} claim a time more than "
+                         f"{ANCHOR_CLOCK_TOLERANCE_SECONDS // 60} min after the timestamp token over them")
+    if tokens:
+        pkg.notes.append(f"NOTICE run {run_id}: the timestamp tokens of {_roots_text(sorted(tokens))} are not "
+                         f"checked: the package has no anchored root there that a coverage statement names")
 
 
-def check_listed_chain(pkg, root, key, entry, run_id, by_chain, proven):
+def check_run_keys(pkg, proving, proofs, run_keys, spans, opening, run, by_chain):
+    """Rule 4 over a run's anchored and final roots, in order. Once a root
+    lists a key, every later one proves the key present and lists every
+    chain an earlier one listed. Before that, the absence of a key is proven
+    at the roots inside its interval in the system manifest. `spans` holds
+    (key, from, to, whether it was cut at the manifest's own start) in the
+    run's cell, `opening` the run's first root in the package. Returns
+    {chain_id: [(root, entry), ...]}, each chain as every root lists it."""
+    cell_id, run_id = run
+    # A root's time, never earlier than that of a root before it.
+    times, newest = [], 0
+    for root in proving:
+        newest = max(newest, _rfc3339_to_epoch(root['statement']['computed_at']))
+        times.append(newest)
+    began = _rfc3339_to_epoch(opening['statement']['computed_at'])
+    listed = {}
+    for key in sorted(run_keys):
+        needed = set()
+        for _, lo, hi, cut in (s for s in spans if s[0] == key):
+            start = _rfc3339_to_epoch(lo) + (0 if cut else REGISTRY_SLOT_SECONDS)
+            until = _rfc3339_to_epoch(hi)
+            if began >= until:
+                continue
+            for i, at in enumerate(times):
+                if at >= start:
+                    needed.add(i)
+                if at >= max(start, until):
+                    break
+        since, chains, missing, exempt = None, {}, [], []
+        for i, root in enumerate(proving):
+            st = root['statement']
+            seq = st['registry_seq']
+            proof = proofs.get(seq, {}).get(key)
+            if proof is None:
+                if since is not None:
+                    pkg.fail(f"{root['rel']}: no proof of key {key} at root seq={seq}, though root seq={since} "
+                             f"lists it: a key once listed is in every later root")
+                else:
+                    (missing if i in needed else exempt).append(seq)
+                continue
+            value, problem = registry_proof_problem(bytes.fromhex(st['root']), bytes.fromhex(st['vrf_public_key']),
+                                                    seq, proof)
+            if problem:
+                pkg.fail(f"{root['rel']}: the proof of key {key} at root seq={seq} is refused: {problem}")
+                continue
+            if value is None:
+                if since is not None:
+                    pkg.fail(f"{root['rel']}: key {key} is absent at root seq={seq}, though root seq={since} lists "
+                             f"it: a key once listed is in every later root")
+                continue
+            entries = value.get('chains') if value.get('format') == REGISTRY_LEAF_FORMAT else None
+            if not isinstance(entries, list):
+                pkg.fail(f"{root['rel']}: the value of key {key} at root seq={seq} is not a {REGISTRY_LEAF_FORMAT} "
+                         f"value")
+                continue
+            here = {}
+            for entry in entries:
+                chain_id = listed_chain_id(pkg, root, key, entry)
+                if chain_id is None:
+                    continue
+                here[chain_id] = (root, entry)
+                check_listing(pkg, chains[chain_id][-1] if chain_id in chains else None, here[chain_id],
+                              (proving[i - 1], times[i - 1]) if i else None, by_chain.get((chain_id, run_id)))
+            for chain_id in sorted(set(chains) - set(here)):
+                pkg.fail(f"{root['rel']}: root seq={seq} no longer lists chain {chain_id}, which root "
+                         f"seq={chains[chain_id][-1][0]['statement']['registry_seq']} lists: a chain once listed is in "
+                         f"every later root, as live or retired")
+            for chain_id, listing in here.items():
+                chains.setdefault(chain_id, []).append(listing)
+            since = seq if since is None else since
+            check_listed_transitions(pkg, root, key, value, run_id, by_chain)
+        intervals = ', '.join(f'{lo} to {hi}' for lo, hi in sorted({s[1:3] for s in spans if s[0] == key}))
+        if missing:
+            pkg.not_established.append(
+                f"COVERAGE NOT ESTABLISHED: run {run_id} holds no proof of key {key} at {_roots_text(missing)}, inside "
+                f"the key's interval in cell {cell_id} ({intervals}): whether the run held a chain of it then is not "
+                f"shown")
+        if exempt:
+            pkg.notes.append(
+                f"NO PROOF NEEDED: run {run_id} holds no proof of key {key} at {_roots_text(exempt)}: the system "
+                f"manifest places the key in cell {cell_id} "
+                + (f"from {intervals}, and no root before it lists the key" if intervals else 'at no time'))
+        listed.update(chains)
+    return listed
+
+
+def listed_chain_id(pkg, root, key, entry):
+    """The chain id of one entry of a key's value, or None after reporting
+    an entry that is not a chain of the key with a well-formed head."""
     seq = root['statement']['registry_seq']
     chain_id = entry.get('chain_id') if isinstance(entry, dict) else None
-    head = entry.get('head') if isinstance(entry, dict) else None
     if not isinstance(chain_id, str) or v2_chain_id_problem(chain_id) or v2_registry_key(chain_id) != key:
         pkg.fail(f"{root['rel']}: key {key} at root seq={seq} lists a chain that is not one of its key")
-        return
-    if head is None:
-        return
-    if not (isinstance(head, dict) and _is_count(head.get('sequence')) and _hex32(head.get('event_hash'))):
+        return None
+    head = entry.get('head')
+    if head is not None and not (isinstance(head, dict) and _is_count(head.get('sequence'))
+                                 and _hex32(head.get('event_hash'))):
         pkg.fail(f"{root['rel']}: chain {chain_id} at root seq={seq} lists a malformed head")
-        return
-    found = by_chain.get((chain_id, run_id))
-    retired = entry.get('retired_through')
-    if not found:
-        if _is_count(retired) and retired >= head['sequence']:
-            pkg.notes.append(f"RETIRED: chain {chain_id} of run {run_id} through seq={retired} under a signed "
-                             f"retirement; not in the package")
-            return
-        pkg.fail(f"chain {chain_id} of run {run_id} is listed under key {key} at root seq={seq} with head "
-                 f"seq={head['sequence']}, but is not in the package")
-        return
-    pack = found[0]
-    if not pack['passed']:
-        return  # its own walk failed and says why
-    if head['sequence'] not in pack['seqs'] or _pack_event_hash(pack, head['sequence']) != head['event_hash']:
-        pkg.fail(f"{pack['label']}: root seq={seq} lists chain {chain_id} at head seq={head['sequence']} "
-                 f"({head['event_hash'][:16]}...), which the chain pack does not hold")
-        return
-    first = entry.get('first_sequence')
-    if _is_count(first) and pack['seqs'] and pack['seqs'][0] > first:
-        retired_spans = [(e['first_sequence'], e['last_sequence'] + 1)
-                         for e in pack['manifest'].get('retirements') or [] if isinstance(e, dict)
-                         and _is_count(e.get('first_sequence')) and _is_count(e.get('last_sequence'))]
-        if _uncovered(retired_spans, first, pack['seqs'][0]):
-            pkg.fail(f"{pack['label']}: starts at seq={pack['seqs'][0]}, but the registry lists chain {chain_id} "
-                     f"from seq={first} and no retirement covers the records before it")
-    proven[(chain_id, run_id)] = max(proven.get((chain_id, run_id), -1), head['sequence'])
+        return None
+    return chain_id
 
 
-def check_uncovered(pkg, last_proving, period_end, system_keys, run_id, by_chain, proven):
-    """Rule 6: records past what the run's last anchored or final root proves.
-    For a final run they fail; for a live run they are reported uncovered."""
-    st = last_proving['statement']
-    for (chain_id, chain_run), found in sorted(by_chain.items()):
-        if chain_run != run_id or not isinstance(chain_id, str) or v2_chain_id_problem(chain_id) \
-                or v2_registry_key(chain_id) not in system_keys:
+def check_listing(pkg, before, now, ahead, found):
+    """One chain at one root against the roots ahead of it: its head never
+    goes back, and a chain listed for the first time had not opened a slot
+    or more before the anchored or final root ahead (`ahead`, its (root,
+    time)), which would have listed it. `before` and `now` are (root,
+    entry); `found` holds the chain's packs, whose first record also says
+    when the chain opened."""
+    root, entry = now
+    seq, chain_id = root['statement']['registry_seq'], entry['chain_id']
+    if before is not None:
+        was, head = before[1].get('head'), entry.get('head')
+        if was is not None and (head is None or head['sequence'] < was['sequence']
+                                or (head['sequence'] == was['sequence'] and head != was)):
+            pkg.fail(f"{root['rel']}: root seq={seq} lists chain {chain_id} at head "
+                     f"{'none' if head is None else 'seq=' + str(head['sequence'])}, behind or beside the head "
+                     f"seq={was['sequence']} that root seq={before[0]['statement']['registry_seq']} lists")
+        return
+    if ahead is None:
+        return
+    opened = _utc_instant(entry.get('opened_at'))
+    if opened is None:
+        pkg.fail(f"{root['rel']}: chain {chain_id} at root seq={seq} names no time it opened")
+        return
+    opened = opened.timestamp()
+    if found and found[0]['passed'] and 0 in found[0]['seqs']:
+        first = _utc_instant((_pack_record(found[0], 0) or {}).get('timestamp_utc'))
+        opened = min(opened, first.timestamp()) if first is not None else opened
+    earlier, at = ahead
+    if at - opened >= REGISTRY_SLOT_SECONDS:
+        pkg.fail(f"{root['rel']}: chain {chain_id} is first listed at root seq={seq} and opened at {_iso(opened)}, "
+                 f"before root seq={earlier['statement']['registry_seq']} of {_iso(at)}, which does not list it")
+
+
+def check_listed_chains(pkg, listed, run_id, by_chain):
+    """Rule 5: every chain a run's roots list is in the package, walked to
+    the heads they list, or retired through them. Returns {chain_id: the
+    highest head sequence proven}."""
+    proven = {}
+    for chain_id, listings in sorted(listed.items()):
+        root, entry = listings[-1]
+        head, seq = entry.get('head'), root['statement']['registry_seq']
+        if head is None:
+            continue
+        found = by_chain.get((chain_id, run_id))
+        retired = entry.get('retired_through')
+        if not found:
+            if _is_count(retired) and retired >= head['sequence']:
+                pkg.notes.append(f"RETIRED: chain {chain_id} of run {run_id} through seq={retired} under a signed "
+                                 f"retirement; not in the package")
+                continue
+            pkg.fail(f"chain {chain_id} of run {run_id} is listed under key {v2_registry_key(chain_id)} at root "
+                     f"seq={seq} with head seq={head['sequence']}, but is not in the package")
             continue
         pack = found[0]
         if not pack['passed']:
             continue  # its own walk failed and says why
-        through = proven.get((chain_id, run_id), -1)
-        beyond = [s for s in pack['seqs'] if s > through]
-        if not beyond:
+        problems, gone = [], []
+        for at, listing in listings:
+            if listing.get('head') is not None:
+                problem, receipt = held_head_problem(pack, listing['head'])
+                if problem:
+                    problems.append(f"{pack['label']}: root seq={at['statement']['registry_seq']} lists chain "
+                                    f"{chain_id} at head seq={listing['head']['sequence']} "
+                                    f"({listing['head']['event_hash'][:16]}...), {problem}")
+                elif receipt is not None:
+                    gone.append((at['statement']['registry_seq'], listing['head']['sequence'], receipt))
+        for problem in problems:
+            pkg.fail(problem)
+        if problems:
             continue
-        span = _seq_range(beyond)
+        if gone:
+            at, last, receipt = gone[-1]
+            sealed = ("whose last event hash is that head's" if receipt['last_sequence'] == last else
+                      'which seals no hash for a record inside its span, so that head is compared with nothing')
+            pkg.notes.append(f"RETIRED {pack['label']}: chain {chain_id} is retired through the head(s) that "
+                             f"{_roots_text([g[0] for g in gone])} list(s); head seq={last} of root seq={at} is under "
+                             f"the receipt at seq={receipt['sequence']}, {sealed}")
+        first = entry.get('first_sequence')
+        if _is_count(first) and pack['seqs'] and pack['seqs'][0] > first:
+            retired_spans = [(e['first_sequence'], e['last_sequence'] + 1)
+                             for e in pack['manifest'].get('retirements') or [] if isinstance(e, dict)
+                             and _is_count(e.get('first_sequence')) and _is_count(e.get('last_sequence'))]
+            if _uncovered(retired_spans, first, pack['seqs'][0]):
+                pkg.fail(f"{pack['label']}: starts at seq={pack['seqs'][0]}, but the registry lists chain {chain_id} "
+                         f"from seq={first} and no retirement covers the records before it")
+        proven[chain_id] = head['sequence']
+    return proven
+
+
+def held_head_problem(pack, head):
+    """(problem or None, retirement or None) of a head a root lists against
+    a walked pack: the pack holds that record, or a retirement of the
+    chain's records from the first covers it. The walk has checked every
+    entry of the pack's ledger against its sealed receipt, which names the
+    hash of its span's last record; the hash of a record inside a span is
+    gone with it."""
+    at = head['sequence']
+    if at in pack['seqs']:
+        same = _pack_event_hash(pack, at) == head['event_hash']
+        return None if same else 'which the chain pack does not hold', None
+    through = retired_through(pack['manifest'])
+    if through is None or at > through:
+        return 'which the chain pack does not hold', None
+    entries, _ = retirement_ledger(pack['manifest'])
+    receipt = next(e for e in entries if e['store'] == pack_store(pack['manifest'])
+                   and e['first_sequence'] <= at <= e['last_sequence'])
+    if at == receipt['last_sequence'] and receipt['last_event_hash'] != head['event_hash']:
+        return (f"and the retirement receipt at seq={receipt['sequence']} seals "
+                f"{receipt['last_event_hash'][:16]}... for that record"), None
+    return None, receipt
+
+
+def check_run_end(pkg, last_proving, windows, run_keys, run_id, by_chain, proven):
+    """Rule 6: what lies past the run's last anchored or final root. After a
+    final root only retirement receipts may follow a chain's head. A live
+    run's later records are reported uncovered, and so is the time from that
+    root to the end of the system's intervals in the cell (`windows`, as the
+    statements that list the run cut them): records removed from the end of
+    a chain leave no other trace."""
+    st = last_proving['statement']
+    seq, at, period_end = st['registry_seq'], st['computed_at'], pkg.period[1]
+    unproven = [(max(lo, at), hi) for lo, hi in windows if max(lo, at) < hi]
+    if not st['final'] and unproven:
+        pkg.uncovered.append(
+            f"UNCOVERED run {run_id}: it is not final and its last anchored root seq={seq} is of {at}: nothing in the "
+            f"package proves what it sealed for the system from {min(unproven)[0]} to {max(u[1] for u in unproven)}")
+    for (chain_id, chain_run), found in sorted(by_chain.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+        if chain_run != run_id or not isinstance(chain_id, str) or v2_chain_id_problem(chain_id) \
+                or v2_registry_key(chain_id) not in run_keys:
+            continue
+        pack = found[0]
+        if not pack['passed']:
+            continue  # its own walk failed and says why
+        through = proven.get(chain_id, -1)
+        beyond = [s for s in pack['seqs'] if s > through]
         if st['final']:
-            pkg.fail(f"{pack['label']}: chain {chain_id} holds {span} past the head its run's final root "
-                     f"seq={st['registry_seq']} lists")
-        else:
+            others = _records_after(pack, through)
+            if others:
+                pkg.fail(f"{pack['label']}: chain {chain_id} holds {_seq_range(others)} past the head its run's final "
+                         f"root seq={seq} lists")
+            elif beyond:
+                pkg.notes.append(f"RETIRED LATER {pack['label']}: chain {chain_id} holds the retirement receipt(s) "
+                                 f"{_seq_range(beyond)} past the head its run's final root seq={seq} lists; nothing "
+                                 f"else follows it")
+            continue
+        later = [s for s in beyond if _stamped_from(pack, s, period_end)]
+        beyond = [s for s in beyond if s not in set(later)]
+        if later:
+            pkg.notes.append(f"AFTER THE PERIOD {pack['label']}: chain {chain_id} holds {_seq_range(later)}, stamped "
+                             f"at or after {period_end} and past the last anchored root seq={seq}")
+        if beyond:
             what = 'opened after that root' if through < 0 else f"past the head seq={through} it lists"
             pkg.uncovered.append(
-                f"UNCOVERED {pack['label']}: chain {chain_id} {span}, {what}: walked and verified, not proven "
-                f"complete (run {run_id} is not final; its last anchored root seq={st['registry_seq']} is of "
-                f"{st['computed_at']}, the period runs to {period_end})")
+                f"UNCOVERED {pack['label']}: chain {chain_id} {_seq_range(beyond)}, {what}: walked and verified, not "
+                f"proven complete (run {run_id} is not final; its last anchored root seq={seq} is of {at}, the "
+                f"period runs to {period_end})")
+
+
+def _stamped_from(pack, seq, instant):
+    """Whether the record at `seq` is stamped at or after `instant`. A
+    record whose time cannot be read is not."""
+    try:
+        return _epoch_of_record(_pack_record(pack, seq) or {}) >= _rfc3339_to_epoch(instant)
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def verify_system_package(manifest_path, manifest, args, attestation_pins, chain_keys):
@@ -24639,6 +24925,11 @@ def verify_system_package(manifest_path, manifest, args, attestation_pins, chain
     if args.records or args.bucket or args.s3_bucket or args.evidence_keys:
         print('ERROR: a system package carries its records in its chain packs; pass --manifest alone',
               file=sys.stderr)
+        return EXIT_CANNOT_EVALUATE
+    try:
+        tsa_roots = load_tsa_roots(args.tsa_root)
+    except (OSError, ValueError) as exc:
+        print(f'ERROR: --tsa-root: {exc}', file=sys.stderr)
         return EXIT_CANNOT_EVALUATE
     print(f'SYSTEM PACKAGE: AI system {pkg.system_id} of organization {pkg.org_id}, {lo} to {hi}')
     packs = walk_scope_packs(pkg, args)
@@ -24655,7 +24946,7 @@ def verify_system_package(manifest_path, manifest, args, attestation_pins, chain
         current, bindings, system_keys = check_control_plane(pkg, attestation_pins)
         transitions = check_transitions(pkg, packs, load_transitions(pkg, keys))
         check_bindings(pkg, current, bindings, transitions, system_keys)
-        check_runs(pkg, keys, current, packs)
+        check_runs(pkg, keys, current, packs, tsa_roots)
         check_continues(pkg, packs, attestation_pins)
         check_follows(pkg, packs)
         for pack in packs:
@@ -24688,7 +24979,8 @@ def verify_system_package(manifest_path, manifest, args, attestation_pins, chain
     if pkg.unsigned and not args.allow_unsigned:
         print('AUTHENTICITY NOT ESTABLISHED: a chain pack carries no signature.')
         return EXIT_UNSIGNED
-    print(f'OK: the system package is complete for {lo} to {hi}: {len(packs)} chain pack(s) verified.')
+    print(f'OK: the system package is complete as presented and signed, {lo} to {hi}: {len(packs)} chain pack(s) '
+          f'verified.')
     return EXIT_OK
 
 
@@ -24893,8 +25185,8 @@ def evidence_v2_self_test():
           'a project id in an earlier manifest or chain head reads as its scope id, and a 2.0 manifest naming a '
           'project_id is refused')
     check('49g', {'evidence-format-v2', 'system-package-v1'} <= VERIFIER_CAPABILITIES
-          and VERIFIER_VERSION == '0.27.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
-          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.27.0')
+          and VERIFIER_VERSION == '0.29.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
+          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.29.0')
 
     # How the runs of one gateway follow each other (C2, C9). The whole set of
     # accepted and refused shapes is contracts/evidence-v2/run-links.v1.json.
