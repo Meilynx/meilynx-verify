@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.29.0 (2026-12-25)
+
+- `verify-pack.py` from meilynx-proxy `main` (`ca53dd99`), byte-identical.
+  It carries the change of 0.28.0, which was not released on its own.
+- **Who this reaches.** Every change below is about the package of one AI
+  system (SPEC §13.3 to §13.6). A pack of one chain gives the same verdict as
+  under 0.27.0. No exit code is new, but some system packages now get another
+  one, and `5` covers one more case. A script that gates on the exit code
+  will see it.
+- **A missing proof that a run held nothing of a route or scope is now exit
+  `4`** (SPEC §13.5 rule 4, 0.28.0). It applies at each anchored or final root
+  inside the time the system had that route or scope. The output says
+  `COVERAGE NOT ESTABLISHED` and names the run, the key and the roots. Before,
+  a root without a proof failed the package (exit 1), wherever it was.
+- **A run that is still open is now exit `5` when its last anchored root is
+  older than the end of the period** (SPEC §13.5 rule 6, §13.6, 0.28.0). The
+  output has an `UNCOVERED run` line with the time nothing proves. Before,
+  such a package passed (exit 0) with no line about it. To get a pass, export
+  the package again once the run has an anchored root as late as the end of
+  the period, or has ended.
+- **Timestamp tokens beside a registry anchor are now checked** (SPEC §13.5,
+  0.28.0). Before, they were not read.
+  - A token whose authority has no known root is exit `2`. Pass its root with
+    `--tsa-root ID=FILE`. A token that cannot be parsed is also exit `2`.
+  - A token that does not verify, or that is over another statement, fails
+    (exit 1).
+  - An anchored root with no token does not change the verdict. A
+    `NOT TIMESTAMPED` line names it.
+- **These packages now verify** (0.28.0). Before, each failed (exit 1):
+  - a system that gained a route or scope during the period, when the roots
+    before that time hold no proof of it;
+  - a retirement of old records sealed after the run's final root;
+  - a retirement that reaches the head a root lists. The root's head must be
+    the one the signed receipt sealed when it is the last record of the
+    retired span. Inside the span there is no hash left to compare, and the
+    `RETIRED` line says so.
+- **Records stamped after the period do not make a package uncovered**
+  (0.28.0). An `AFTER THE PERIOD` line names them. Before, they gave exit `5`.
+- **Roots are compared with each other** (SPEC §13.5 rule 4, 0.28.0). A chain
+  whose head goes back from one root to the next fails (exit 1); before, it
+  passed. A route, scope or chain a root lists must be in every later root. A
+  chain that opened before an earlier root must have been listed by it.
+- **A coverage statement says whose listing it rests on** (SPEC §13.3,
+  0.29.0). It is the gateway's signed report of its own bucket, or the
+  control plane's own listing beside that report. The verifier prints which
+  one in a `COVERAGE` line. An established statement that does not say it
+  fails (exit 1); before, it passed.
+- **The reason `report_mismatch` is read** (0.29.0). A coverage statement that
+  could not be established for that reason is exit `4`; before, it failed
+  (exit 1).
+- **The line a system package passes with changed** (0.29.0). It now reads
+  `OK: the system package is complete as presented and signed, <from> to
+  <to>: N chain pack(s) verified.` A script that matches the old line will not
+  find it. Use the exit code.
+- No new record version, manifest version, exit code, capability or flag.
+- `--self-test`: 361 assertions pass, the same set as in 0.27.0.
+- The witness receipt example bumped to 0.29.0.
+
 ## 0.27.0 (2026-12-25)
 
 - `verify-pack.py` from meilynx-proxy `main` (`46e09574`), byte-identical.
