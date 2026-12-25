@@ -154,6 +154,21 @@ Record signatures:
     announces, and the SIGNATURES line says so.
         python verify-pack.py --records ./records --manifest manifest.json \\
             --chain-signing-key <64 hex characters>
+    A pinned key must have signed the newest signature, whatever the chain
+    says about its own keys. A chain signed only by another key fails, even
+    when it says that key was held back.
+    A pack can hold signatures under a key it does not announce before them:
+    its first records were retired and the announcement with them, or the
+    gateway never announced the key. Those signatures are counted as not
+    checked, and the pack cannot be evaluated (exit 2) until you pass that
+    key too. The verdict gives their number and sequences, and the
+    fingerprint of the key when the chain names it. Pass every key the pack
+    was signed under, one --gateway-key each:
+        python verify-pack.py --records ./records --manifest manifest.json \\
+            --gateway-key <current key> --gateway-key <earlier key>
+    In a pack that holds the chain from its first record, a signature that
+    verifies neither under a key you pinned nor under the key announced
+    before it fails.
 
 Gateway evidence key:
     A gateway's one Ed25519 evidence key signs its records (record_sig), its
@@ -224,9 +239,12 @@ Evidence format v2 (manifest 2.0):
     The verifier checks every chain pack, then that the package is complete:
     every chain the registry proves for the system's keys is present and
     walked to the head the registry lists, and no chain of another system is
-    counted. Records past what an anchored root proves are reported as
-    uncovered (exit 5). `--evidence-keys DIR` reads the gateway attestations
-    of a chain pack from DIR when the pack carries none of its own.
+    counted. Where a chain says a route was bound or moved, or a draft system
+    merged into this one, the verifier checks the statement against the
+    binding the control plane signed and against the chain it names. Records
+    past what an anchored root proves are reported as uncovered (exit 5).
+    `--evidence-keys DIR` reads the gateway attestations of a chain pack from
+    DIR when the pack carries none of its own.
 
 Prerequisites (online mode only):
     pip install google-cloud-storage
@@ -304,7 +322,10 @@ Exit codes (the same in --bucket and --records mode; when several apply,
        --conditions-sha256 verdict whose acceptance is not in the pack and
        was not given with --conditions-acceptance, a pack or OCSF export
        manifest signed by a gateway evidence key checked with neither
-       --attestation-key nor --gateway-key, or a command-line usage error.
+       --attestation-key nor --gateway-key, record signatures under a key the
+       pack does not announce before them and you did not pin (pass it with
+       --gateway-key; --allow-unsigned does not accept them), or a
+       command-line usage error.
     3  unsigned pack: the chain verified, but no signature establishes who
        produced the manifest. Pass --allow-unsigned to accept it. A signed
        pack stripped of its signature and relabelled window A lands here,
@@ -517,7 +538,8 @@ EVIDENCE_MODE_INDEX_FIELDS = ("sequence", "mode", "source")
 # `record-signatures-v1` checks every record's Ed25519 `record_sig` over
 # (chain_id, sequence_number, event_hash), labels the unsigned prefix sealed
 # before `chain_signing_started`, and with --chain-signing-key requires the
-# newest signature to be the pinned key's.
+# newest signature to be the pinned key's. Since 0.26.0 a signature no key
+# could check makes the pack exit 2 with their count and sequences.
 # `compliance-records-v1` reads v1.20 compliance.record records (one record
 # retrieved from a vendor compliance API with the customer's own key) and
 # recomputes the digests of the stored record, its findings and its file bytes.
@@ -5087,6 +5109,17 @@ def v2_registry_key(chain_id):
     if tag == 'e':
         return f'endpoint:{parts[1]}:{parts[2]}:{parts[3]}'
     return 'sealer'
+
+
+def v2_chain_lane(chain_id):
+    """The internal chain id a gateway's v2 chain goes on from: `shadow` for
+    `g.shadow`, `proxy` for a scope, route or `g.proxy` chain. None for an
+    id outside the v2 grammar and for a collector's chain."""
+    if v2_chain_id_problem(chain_id) is not None:
+        return None
+    if chain_id == 'g.shadow':
+        return 'shadow'
+    return 'proxy' if chain_id.split('.')[0] in ('s', 'r', 'g') else None
 
 
 def _v2_chain_binds_claims(a):
@@ -10173,21 +10206,76 @@ def record_chain_id(event):
     return SOURCE_TO_CHAIN_ID.get(event.get('source') or 'proxy')
 
 
-def boundary_key_of(event):
-    """(raw key, None) for a `chain_signing_started` admin record, (None,
-    problem) for one whose key is malformed, (None, None) for any other
-    record."""
+# The records that say where a chain or a run begins or ends. A v2 chain's
+# chain_opened, at sequence 0, announces the key that signs it, or says why
+# none does (`unsigned_reason`); its `follows` names the head the run before
+# left in the same chain. A chain_resumed, in a v1 chain, states that the
+# gateway returned to v1 from a v2 run: it names that run, the head it left in
+# the scope's chain, and the key that signs from there.
+CHAIN_OPENED = 'chain_opened'
+CHAIN_RESUMED = 'chain_resumed'
+UNSIGNED_REASONS = ('lost', 'stopped', 'pending')
+RETURN_REASONS = ('not_enabled', 'claims_unavailable', 'claims_changed')
+# The record by which a v2 chain says a route was bound or moved, or a draft AI
+# system merged into another (stated_transition).
+CHAIN_TRANSITION = 'chain_transition'
+
+
+def _is_v2_event(event):
+    """Whether `event` (a stored record or inner_record_view of one) is of a
+    v2 chain: only such a record carries an attribution."""
+    return isinstance(event.get('attribution'), dict)
+
+
+def announces_key(event):
+    """The action of a record that says which key signs from it on:
+    chain_signing_started in any chain, a v2 chain's chain_opened, a v1
+    chain's chain_resumed. None for any other record."""
     admin = event.get('admin_action')
-    if not isinstance(admin, dict) or admin.get('action_type') != CHAIN_SIGNING_STARTED:
+    action = admin.get('action_type') if isinstance(admin, dict) else None
+    if action == CHAIN_SIGNING_STARTED or action == (CHAIN_OPENED if _is_v2_event(event) else CHAIN_RESUMED):
+        return action
+    return None
+
+
+def boundary_key_of(event):
+    """(raw key, None) for a record that announces the key that signs from
+    it on (announces_key), (None, problem) for one whose key is malformed,
+    (None, None) for any other record and for a chain_opened that says why
+    no key signs it (unsigned_opening_of reads it)."""
+    action = announces_key(event)
+    if action is None:
         return None, None
+    problem = f'{action} carries no well-formed public key'
     try:
-        meta = json.loads(admin.get('metadata_json') or '{}')
+        meta = json.loads(event['admin_action'].get('metadata_json') or '{}')
     except ValueError:
-        return None, 'chain_signing_started carries no well-formed public key'
+        return None, problem
+    if action == CHAIN_OPENED and isinstance(meta, dict) and meta.get('unsigned_reason') is not None:
+        return None, None
     raw = parse_chain_key(meta.get('public_key')) if isinstance(meta, dict) else None
     if raw is None or meta.get('public_key_fingerprint') != chain_key_fingerprint(raw):
-        return None, 'chain_signing_started carries no well-formed public key'
+        return None, problem
     return raw, None
+
+
+def unsigned_opening_of(event):
+    """(whether `event` is a v2 chain's chain_opened that says no key signs
+    it, problem or None). It gives a reason this verifier knows, and carries
+    neither a key nor a signature."""
+    if announces_key(event) != CHAIN_OPENED:
+        return False, None
+    try:
+        meta = json.loads(event['admin_action'].get('metadata_json') or '{}')
+    except ValueError:
+        return False, None
+    if not isinstance(meta, dict) or meta.get('unsigned_reason') is None:
+        return False, None
+    if meta['unsigned_reason'] not in UNSIGNED_REASONS:
+        return True, 'the chain_opened gives no reason this verifier knows for opening unsigned'
+    if meta.get('public_key') is not None or event.get('record_sig') is not None:
+        return True, 'the chain_opened says nothing signs it, and carries a key or a signature'
+    return True, None
 
 
 # The evidence-key seals a gateway writes on its chain.
@@ -10315,16 +10403,49 @@ class RecordSignatureWalk:
     credited as attested). A record signed while the key is lost (the
     `evidence_key_rekeyed` seal) is checked under the key the next boundary
     announces. A rotation seal's statement must verify under the key in force.
-    `facts` lists every checked signature as (seq, chain_id, fingerprint or
-    None when unchecked, pending), for the attestation check after the walk."""
 
-    def __init__(self, pinned=(), pinned_label=None):
+    A v2 chain's `chain_opened` announces its first key, or says why none
+    signs yet and opens such a stretch; a v1 chain's `chain_resumed` announces
+    the key the gateway signs with once it returned from a v2 run. Both are
+    signed by the key they name.
+
+    A key the chain says was held back (a `pending_acknowledgement` stop seal
+    that verified) is set aside before the newest signature is judged. A
+    pinned key never is: once approved it signs again. A chain whose every
+    signature is set aside holds none of the pinned key's and fails, whatever
+    it says about its own keys.
+
+    Unknown is reported as unknown. When the walk did not read every record
+    from sequence 0 (the records before the pack's first were retired), the
+    record that announced the key in force there can be gone. Signatures
+    under no pinned key are then left unchecked and counted (`unchecked`), up
+    to the first boundary the pack holds, and the newest signature, which
+    commits to them, must still be a pinned key's. With no boundary after
+    them they fail, and so does another key's signature once a pinned key has
+    signed. With no pinned key at all, every signature before the first
+    boundary is left unchecked. A pack with an unchecked signature is never a
+    pass (exit 2). `named_keys` lists the keys the chain's own seals name for
+    them.
+
+    `facts` lists every checked signature as (seq, chain_id, fingerprint or
+    None when unchecked, pending), for the attestation check after the walk.
+    `reader_keys`, when given, are the pinned keys the reader chose; the rest
+    are keys the pack's attestations name."""
+
+    def __init__(self, pinned=(), pinned_label=None, reader_keys=None):
         self.pinned = {chain_key_fingerprint(k): k for k in pinned}
         self.pinned_label = pinned_label
+        self.reader_pins = set(self.pinned) if reader_keys is None else {chain_key_fingerprint(k) for k in reader_keys}
         self.active = None
         self.unsigned_prefix = []
         self.signed = 0
-        self.unchecked = 0
+        # The sequences whose signature no key checked, and the fingerprints
+        # the chain's seals give for the keys that signed them.
+        self.unchecked = []
+        self.named_keys = []
+        # Whether every record from sequence 0 up to here was read.
+        self.whole = True
+        self.next_seq = 0
         self.started_at = None
         self.boundaries = []
         self.first_bad = None
@@ -10340,6 +10461,11 @@ class RecordSignatureWalk:
         self.stops = []
         self.stretches = []
         self.deferred = []
+        # Signatures under no pinned key, before any boundary, as (seq,
+        # chain_id, pending): the key's own announcement may be gone.
+        self.before_first_key = []
+        # Whether a pinned key signed a record before any boundary.
+        self.pinned_signed = False
 
     def _credit(self, seq, chain_id, key, pending):
         fp = chain_key_fingerprint(key)
@@ -10349,6 +10475,16 @@ class RecordSignatureWalk:
             self.stretches[-1]['signed'].append(seq)
         if self.newest_seq is None or seq > self.newest_seq:
             self.newest_seq, self.newest_fingerprint = seq, fp
+
+    def _leave_unchecked(self, seq, chain_id, pending):
+        self.signed += 1
+        self.unchecked.append(seq)
+        self.facts.append((seq, chain_id, None, pending))
+
+    def _name_key(self, fingerprint):
+        """Note a key a seal names that no key of this walk is."""
+        if fingerprint not in self.pinned and fingerprint not in self.named_keys:
+            self.named_keys.append(fingerprint)
 
     def _open_stretch(self, kind, seq):
         self.stretches.append({'kind': kind, 'seq': seq, 'unsigned': [], 'signed': []})
@@ -10372,7 +10508,15 @@ class RecordSignatureWalk:
 
     def check(self, seq, event):
         """Problems for one record whose hash verified; [] when it checks out."""
+        self.whole = self.whole and seq == self.next_seq
+        self.next_seq = seq + 1
         raw, problem = boundary_key_of(event)
+        if problem:
+            return [problem]
+        announced = announces_key(event) if raw is not None else None
+        if announced in (CHAIN_OPENED, CHAIN_RESUMED) and event.get('record_sig') is None:
+            return [f'the {announced} names a signing key and is unsigned']
+        opens_unsigned, problem = unsigned_opening_of(event)
         if problem:
             return [problem]
         action, meta = evidence_seal_of(event)
@@ -10384,19 +10528,27 @@ class RecordSignatureWalk:
         problems = []
         if raw is not None:
             problems += self._resolve_deferred(raw, seq)
+            for earlier in self.before_first_key:
+                self._leave_unchecked(*earlier)
+            self.before_first_key = []
             self.active = raw
             self.mode = 'signing'
-            self.boundaries.append((seq, chain_key_fingerprint(raw)))
+            self.boundaries.append((seq, chain_key_fingerprint(raw), announced))
             try:
                 boundary_meta = json.loads(event['admin_action'].get('metadata_json') or '{}')
             except ValueError:
                 boundary_meta = {}
             self.boundary_events.append({'seq': seq, 'chain': chain_id, 'fingerprint': chain_key_fingerprint(raw),
-                                         'meta': boundary_meta})
+                                         'meta': boundary_meta, 'action': announced})
+        elif opens_unsigned:
+            self.active, self.mode = None, 'lost'
+            self._open_stretch('opened', seq)
         elif action == EVIDENCE_KEY_LOST:
             if self.active is not None and meta['expected_fingerprint'] != chain_key_fingerprint(self.active):
                 problems.append(f"evidence_key_lost names the expected key {meta['expected_fingerprint']}, but the key "
                                 f"in force is {chain_key_fingerprint(self.active)}")
+            if not self.boundaries:
+                self._name_key(meta['expected_fingerprint'])
             self.losses.append({'seq': seq, 'chain': chain_id, 'expected': meta['expected_fingerprint'],
                                 'found': meta['found'], 'found_fingerprint': meta.get('found_fingerprint')})
             self.active, self.mode = None, 'lost'
@@ -10404,6 +10556,8 @@ class RecordSignatureWalk:
         elif action == EVIDENCE_KEY_REKEYED:
             self.rekeys.append({'seq': seq, 'chain': chain_id, 'lost': meta['lost_fingerprint'],
                                 'new': meta['new_fingerprint'], 'new_key_seq': meta['new_key_seq']})
+            if not self.boundaries:
+                self._name_key(meta['lost_fingerprint'])
             if self.mode != 'lost':
                 self._open_stretch('rekeyed', seq)
             self.active, self.mode = None, 'lost'
@@ -10437,20 +10591,27 @@ class RecordSignatureWalk:
         if keys:
             msg = record_sig_message(chain_id, seq, event_hash)
             key = next((k for k in keys if ed25519_verify(k, msg, bytes.fromhex(sig))), None)
-            if key is None:
-                fingerprints = ', '.join(chain_key_fingerprint(k) for k in keys)
-                return problems + [f'record_sig does not verify under the chain signing key ({fingerprints})']
+        if key is not None:
             self._credit(seq, chain_id, key, pending)
+            self.pinned_signed = self.pinned_signed or self.active is None
+        elif not keys:
+            self._leave_unchecked(seq, chain_id, pending)
+        elif self.active is None and not self.whole and not self.pinned_signed:
+            self.before_first_key.append((seq, chain_id, pending))
         else:
-            self.unchecked += 1
-            self.signed += 1
-            self.facts.append((seq, chain_id, None, pending))
+            fingerprints = ', '.join(chain_key_fingerprint(k) for k in keys)
+            return problems + [f'record_sig does not verify under the chain signing key ({fingerprints})']
         if action == EVIDENCE_KEY_SIGNING_STOPPED:
-            if key is not None and meta['fingerprint'] != chain_key_fingerprint(key):
-                problems.append(f"evidence_key_signing_stopped names the key {meta['fingerprint']}, but it is signed "
-                                f"by {chain_key_fingerprint(key)}")
-            self.stops.append({'seq': seq, 'chain': chain_id, 'fingerprint': meta['fingerprint'],
-                               'reason': meta['reason']})
+            # A stop seal no key checked still says the records after it may
+            # be unsigned. Only a checked one holds back the key it names.
+            if key is None:
+                self._name_key(meta['fingerprint'])
+            else:
+                if meta['fingerprint'] != chain_key_fingerprint(key):
+                    problems.append(f"evidence_key_signing_stopped names the key {meta['fingerprint']}, but it is "
+                                    f"signed by {chain_key_fingerprint(key)}")
+                self.stops.append({'seq': seq, 'chain': chain_id, 'fingerprint': meta['fingerprint'],
+                                   'reason': meta['reason']})
             self.mode = 'stopped'
             self._open_stretch('stopped', seq)
         elif action == EVIDENCE_KEY_ROTATED:
@@ -10459,10 +10620,29 @@ class RecordSignatureWalk:
             if problem:
                 problems.append(problem)
             else:
+                if key is None:
+                    self._name_key(statement['old_fingerprint'])
                 self.rotations.append({'seq': seq, 'chain': chain_id, 'old': statement['old_fingerprint'],
                                        'new': statement['new_fingerprint'], 'new_key_seq': statement['new_key_seq'],
                                        'statement': statement, 'signature': signature, 'verified': key is not None})
         return problems
+
+    def statement_problem(self, seq, message, statement, signature):
+        """Why a statement sealed in the record at `seq`, just checked, is not
+        signed as that record is: Ed25519 over `message`, under the key that
+        verified the record. None when it is, and when no key checked the
+        record either, which `unchecked` already counts."""
+        if self.mode in ('stopped', 'lost') or not self.facts or self.facts[-1][0] != seq:
+            return 'is sealed while no key signs the chain'
+        fingerprint = self.facts[-1][2]
+        if fingerprint is None:
+            return None
+        key = self.active if self.active is not None else self.pinned[fingerprint]
+        if (statement.get('key_fingerprint') != fingerprint or not isinstance(signature, str)
+                or not _SIG_HEX_RE.fullmatch(signature)
+                or not ed25519_verify(key, message, bytes.fromhex(signature))):
+            return 'is not signed by the key in force'
+        return None
 
     def note_failure(self, seq, event_id, problem):
         if self.first_bad is None:
@@ -10473,9 +10653,35 @@ class RecordSignatureWalk:
             return 'false'
         return 'partial' if self.unsigned_prefix or any(s['unsigned'] for s in self.stretches) else 'true'
 
+    def unchecked_reason(self):
+        """Which signatures no key checked, why, and the key that would
+        check them; None when every signature was checked."""
+        if not self.unchecked:
+            return None
+        named = ', '.join(self.named_keys)
+        reason = (f'{len(self.unchecked)} record signature(s) were not checked ({_seq_range(self.unchecked)}): they '
+                  f'are under a key this pack does not announce before them and you did not pin')
+        if named:
+            key = 'that key' if len(self.named_keys) == 1 else 'the keys'
+            reason += (f"; the chain names {key} as {named}. Pass it with "
+                       f"{'another' if self.pinned else '--gateway-key, and the current one with another'} "
+                       f"--gateway-key")
+        elif self.pinned:
+            reason += '. Pass it with another --gateway-key'
+        else:
+            reason += (". Pass the gateway's evidence key with --gateway-key (the gateway publishes it on /readyz as "
+                       "chain_signing_public_key)")
+        return reason
+
     def finish(self):
         """(problems, lines): the walk-level check and the summary lines."""
         problems, lines = [], []
+        if self.before_first_key:
+            problems.append(f'record_sig of {_seq_range([seq for seq, *_ in self.before_first_key])} verifies under '
+                            f"no pinned key ({', '.join(sorted(self.pinned))}), and no record after it announces "
+                            f"another key")
+            self.facts += [(seq, chain_id, None, pending) for seq, chain_id, pending in self.before_first_key]
+            self.before_first_key = []
         # Signatures sealed after a lost key that no later boundary resolved.
         for seq, chain_id, event_hash, sig, expected in self.deferred:
             msg = record_sig_message(chain_id, seq, event_hash)
@@ -10487,42 +10693,58 @@ class RecordSignatureWalk:
                 problems.append(f'record_sig of seq={seq}, sealed after the evidence key was lost, verifies under no '
                                 f'pinned key, and no chain_signing_started after it announces its key')
             else:
-                self.unchecked += 1
-                self.signed += 1
-                self.facts.append((seq, chain_id, None, False))
+                self._leave_unchecked(seq, chain_id, False)
+                if expected is not None:
+                    self._name_key(expected)
         self.deferred = []
         # A key the control plane held back (its pending_acknowledgement stop
         # seal is on the chain) is judged after the walk as not attested;
         # the newest signature of any other key must verify
         # under a pinned key.
-        held = {s['fingerprint'] for s in self.stops if s['reason'] == 'pending_acknowledgement'}
-        judged = [(seq, fp) for seq, _, fp, _ in self.facts if fp is not None and fp not in held]
-        newest_fingerprint = max(judged)[1] if judged else None
-        if self.pinned and judged and newest_fingerprint not in self.pinned:
+        held = {s['fingerprint'] for s in self.stops if s['reason'] == 'pending_acknowledgement'} - set(self.pinned)
+        checked = [(seq, fp) for seq, _, fp, _ in self.facts if fp is not None]
+        judged = [(seq, fp) for seq, fp in checked if fp not in held]
+        newest_is_pinned = bool(judged) and max(judged)[1] in self.pinned
+        if self.pinned and judged and not newest_is_pinned:
             problems.append(
                 'the newest signed record does not verify under the pinned chain signing key '
                 f"({', '.join(sorted(self.pinned))}); the chain was re-signed under another key")
+        if self.reader_pins and checked and not judged:
+            problems.append(
+                f"no record is signed by the pinned chain signing key ({', '.join(sorted(self.reader_pins))}): every "
+                f"signature is under a key the chain itself says was held back ({', '.join(sorted(held))})")
         if self.unsigned_prefix:
             lo, hi = self.unsigned_prefix[0], self.unsigned_prefix[-1]
             lines.append(f'SIGNATURES unsigned prefix seq={lo}..{hi} ({len(self.unsigned_prefix)} records): '
                          f'sealed before chain_signing_started, verified by hash only')
         if self.signed:
-            if self.unchecked:
-                how = (f'{self.unchecked} not checked: no chain_signing_started in this pack and no '
-                       f'--chain-signing-key')
-            elif self.pinned:
-                how = f"checked, the newest under {self.pinned_label or 'the pinned key'}"
-            else:
-                how = ('checked under the key the chain announces; pin it with --chain-signing-key '
-                       '(the proxy publishes it on /readyz)')
-            bounds = ', '.join(f'seq={s} {fp}' for s, fp in self.boundaries) or 'none in this pack'
+            how = []
+            if checked and self.pinned:
+                label = self.pinned_label or 'the pinned key'
+                how.append(f'checked, the newest under {label}' if newest_is_pinned else f'checked, not under {label}')
+            elif checked:
+                how.append('checked under the key the chain announces; pin it with --chain-signing-key '
+                           '(the proxy publishes it on /readyz)')
+            if len(judged) < len(checked):
+                how.append(f'{len(checked) - len(judged)} under a key held back pending acknowledgement, set aside')
+            if self.unchecked and (self.pinned or self.boundaries):
+                how.append(f"{len(self.unchecked)} not checked: under a key the pack's first records do not announce "
+                           f"and you did not pin, committed to by the records after them")
+            elif self.unchecked:
+                how.append(f'{len(self.unchecked)} not checked: no chain_signing_started in this pack and no '
+                           f'--chain-signing-key')
+            how = '; '.join(how)
+            bounds = ', '.join(f"seq={s} {fp}{'' if a == CHAIN_SIGNING_STARTED else f' ({a})'}"
+                               for s, fp, a in self.boundaries) or 'none in this pack'
             lines.append(f'SIGNATURES signed={self.state()}: {self.signed} records from seq={self.started_at}, '
                          f'{how}; chain_signing_started: {bounds}')
+        elif self.started_at is not None:
+            lines.append('SIGNATURES signed=false: no record_sig in this pack verified')
         else:
             lines.append('SIGNATURES signed=false: no record in this pack carries a record_sig')
         for stretch in self.stretches:
             seal = {'stopped': EVIDENCE_KEY_SIGNING_STOPPED, 'lost': EVIDENCE_KEY_LOST,
-                    'rekeyed': EVIDENCE_KEY_REKEYED}[stretch['kind']]
+                    'rekeyed': EVIDENCE_KEY_REKEYED, 'opened': CHAIN_OPENED}[stretch['kind']]
             if stretch['unsigned']:
                 lines.append(f"SIGNATURES unsigned after {seal} at seq={stretch['seq']}: "
                              f"{len(stretch['unsigned'])} record(s) {_seq_range(stretch['unsigned'])}, accepted "
@@ -10539,7 +10761,7 @@ class RecordSignatureWalk:
 def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=False, holders=None,
                          receipts_out=None, records_out=None, stripped=frozenset(), cannot_evaluate_out=None,
                          stubs=None, chain_keys=(), signatures_out=None, chain_keys_label=None,
-                         retired_out=None, retention_policies=None, policy_keys=()):
+                         retired_out=None, retention_policies=None, policy_keys=(), reader_keys=None):
     """Walk each event in the manifest, fetch its record through `fetch(seq)`,
     recompute the hash and check the chain linkage. Source-agnostic: `fetch`
     is the only thing that differs between the GCS and the offline path, so
@@ -10577,7 +10799,10 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
     the walk's verdict (`state`: true / false / partial) and the walk itself
     (`walk`), which the gateway evidence-key check reads after the walk.
     `chain_keys_label` names the pinned keys in the SIGNATURES line when they
-    are not the reader's own (the attested keys of --attestation-key).
+    are not the reader's own (the attested keys of --attestation-key);
+    `reader_keys` then lists the ones that are. A signature no key could check
+    does not fail the walk: the caller reads `walk.unchecked` and never calls
+    such a pack verified.
 
     A manifest 1.6 carries the `retirements` ledger. A gap
     between two records, or before the first, is then retired when the
@@ -10590,7 +10815,7 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
     could check is appended to `cannot_evaluate_out` (exit 2). Any other gap
     fails. `retired_out`, when given, receives the retired spans' summary."""
     stubs = stubs or {}
-    sig_walk = RecordSignatureWalk(chain_keys, chain_keys_label)
+    sig_walk = RecordSignatureWalk(chain_keys, chain_keys_label, reader_keys)
     hash_version = manifest.get('hash_version', '')
     if hash_version not in SUPPORTED_HASH_VERSIONS:
         print(
@@ -10663,6 +10888,8 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
     # receipt's payload.
     pack_records = {}
     receipts = {}
+    # The bind that closed a route's provisional chain: its last record.
+    closed_by = None
 
     for entry in sorted(events_in_manifest, key=lambda e: e['sequence']):
         seq = entry['sequence']
@@ -10685,6 +10912,10 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                        f"retirement(s) (receipt {', '.join('seq=%d' % e['sequence'] for e in spans)}), policy "
                        f"revision {revisions}; the receipts are checked after the walk")
                 link_targets = {link}
+
+        if closed_by is not None:
+            report(f"FAIL seq={seq}: a record follows transition {closed_by}, which closed the chain")
+            all_passed = False
 
         try:
             raw = fetch(seq)
@@ -10750,6 +10981,37 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             report(f"FAIL seq={seq}: {format_problem}")
             all_passed = False
             continue
+        # A v2 chain's chain_opened that continues a v1 chain names
+        # a continue binding that is whole under the key it names, into this
+        # chain and run. Whose key it is, and the v1 head, a system package
+        # checks against the cell's pinned attestation key (check_continues).
+        if v2_chain is not None and seq == 0:
+            _, continue_problem = chain_opened_continues(event)
+            if continue_problem:
+                report(f"FAIL seq=0: the chain_opened does not continue its v1 chain: {continue_problem}")
+                all_passed = False
+                continue
+            names_problem = chain_opened_names_problem(event)
+            if names_problem:
+                report(f"FAIL seq=0: {names_problem}")
+                all_passed = False
+                continue
+            _, follows_problem = chain_opened_follows(event)
+            if follows_problem:
+                report(f"FAIL seq=0: the chain_opened does not follow its earlier run: {follows_problem}")
+                all_passed = False
+                continue
+        elif v2_chain is not None and announces_key(event) == CHAIN_OPENED:
+            report(f"FAIL seq={seq}: a chain opens once; a second chain_opened is sealed in it")
+            all_passed = False
+            continue
+        # A chain_resumed states what it must, or the record states no return.
+        if v2_chain is None and announces_key(event) == CHAIN_RESUMED:
+            _, return_problem = stated_return_of(event)
+            if return_problem:
+                report(f"FAIL seq={seq}: {return_problem}")
+                all_passed = False
+                continue
         # The checks after the hash read a v2 record's inner record (with its
         # attribution beside it); the hash covers the record as stored.
         view = inner_record_view(event)
@@ -10891,6 +11153,23 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                 sig_ok = False
             if seq in receipt_records:
                 receipt_records[seq]['mode'] = sig_walk.mode
+            # A transition a v2 chain states (C4): what it says of this chain,
+            # and the signature of its statement. What it says of another
+            # chain, and the binding it names, a system package checks.
+            if v2_chain is not None:
+                stated, problem = stated_transition(event)
+                if stated is not None:
+                    problem = (transition_head_problem(stated, v2_chain, seq, stored_prev)
+                               or sig_ok and sig_walk.statement_problem(seq, stated['message'], stated['statement'],
+                                                                        stated['signature']))
+                    closed_by = stated['id'] if stated['closes'] else None
+                if problem:
+                    report(f"FAIL seq={seq}: the transition it carries {problem}")
+                    all_passed = False
+                    content_ok = False
+                elif stated is not None:
+                    report(f"TRANSITION seq={seq}: {stated['kind']} {stated['id']}, under binding "
+                           f"{stated['authority']}{'; it ends the chain' if stated['closes'] else ''}")
         # A manifest 1.2 entry names the object holding its record.
         if references_objects:
             problem = object_reference_problem(entry, holders)
@@ -10993,8 +11272,8 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                            "attested; such a gateway retires nothing")
             elif signed_facts[seq][2] is None:
                 unchecked.add(seq)
-                note = ("its record_sig was not checked: no chain_signing_started in this pack and no "
-                        "--chain-signing-key or --attestation-key, so nothing says the gateway sealed it")
+                note = ("its record_sig was not checked: this pack does not announce the key it is signed under, and "
+                        "no key you gave verifies it, so nothing says the gateway sealed it")
                 report(f"CANNOT EVALUATE retirement seq={seq}: {note}")
                 if cannot_evaluate_out is not None:
                     cannot_evaluate_out.append((seq, f"retirement receipt {note}"))
@@ -11050,6 +11329,7 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
     if signatures_out is not None:
         signatures_out['state'] = sig_walk.state()
         signatures_out['walk'] = sig_walk
+        signatures_out['unchecked_receipts'] = [] if ledger is None else sorted(unchecked)
 
     # Each receipt's evidence against the records in
     # this pack, then the manifest's receipt index against the receipts.
@@ -14111,11 +14391,14 @@ def required_coverage_status(manifest, require_through):
 # Records of format v2, chain heads of format v3, key attestations of version
 # 2 and manifest 2.0 chain and system packages (see the module docstring).
 # A system package writes no receipt: --receipt describes one chain.
+# Since 0.27.0 the transitions a v2 chain states (a route bound or moved, a
+# draft system merged) are checked: their signature, the heads they name, the
+# binding that authorizes them, and what the registry lists of them.
 #
 # --receipt FILE writes what the run concluded as a content-free JSON
 # receipt (`meilynx.verification_receipt.v1`, RFC 8785 bytes).
 
-VERIFIER_VERSION = "0.25.0"
+VERIFIER_VERSION = "0.27.0"
 WITNESS_MANIFEST_FORMAT = "meilynx.witness_manifest.v1"
 WITNESS_MANIFEST_NAME = "witness-manifest.json"
 WITNESS_SIGNATURE_DOMAIN = WITNESS_MANIFEST_FORMAT.encode("ascii") + b"\x00"
@@ -15240,13 +15523,17 @@ def retention_hold_overlap(hold, chains, first, last, oldest, newest):
     its internal id (the receipt's chain_id, `proxy`) and to the name it is
     witnessed under, a bucket chain's `chain_tnt_..._run_...` (the pack's
     prefix): the control plane names an incident hold by the chain its
-    contradicting head was witnessed on. A time span is compared
+    contradicting head was witnessed on. A hold on a whole internal chain (no
+    sequences) also reaches the v2 chains its records go on in
+    (v2_chain_lane): it was placed to keep them. A hold on sequences names
+    records of the chain it names, and stays there. A time span is compared
     with the span's oldest and newest records, so any intersection counts:
     the strict reading, under which a gateway ends its prefix before the
     first record that would bring the span into a hold's time span."""
     how = []
     if hold['chain_id'] is not None:
-        if hold['chain_id'] not in chains:
+        lanes = set() if hold['sequences'] is not None else {v2_chain_lane(c) for c in chains}
+        if hold['chain_id'] not in chains and hold['chain_id'] not in lanes:
             return None
         how.append(f"chain {hold['chain_id']}")
     seqs = hold['sequences']
@@ -19696,7 +19983,7 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
         # acknowledged_loss attestation.
         acknowledged = {fp for fp, e in table.items() if e['ack']}
         for chain in chains:
-            events = sorted([(b['seq'], 1, 'boundary', b['fingerprint'], None) for b in walk.boundary_events
+            events = sorted([(b['seq'], 1, 'boundary', b['fingerprint'], b['action']) for b in walk.boundary_events
                              if b['chain'] == chain]
                             + [(r['seq'], 0, 'rekey', r['new'], r['lost']) for r in walk.rekeys if r['chain'] == chain]
                             + [(lost['seq'], 0, 'lost', None, lost['expected']) for lost in walk.losses
@@ -19716,7 +20003,7 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
                     continue
                 if previous is not None and fingerprint != previous and fingerprint not in judged:
                     if (previous, fingerprint) not in links and fingerprint not in acknowledged:
-                        failures.append(f'FAIL seq={seq}: key replaced without acknowledgement: chain_signing_started '
+                        failures.append(f'FAIL seq={seq}: key replaced without acknowledgement: {other} '
                                         f'announces {fingerprint} after {previous}, with no rotation the old key '
                                         f'signed and no acknowledged_loss attestation for {fingerprint} in this pack')
                     judged.add(fingerprint)
@@ -20477,7 +20764,9 @@ def retirement_self_test():
     unsigned, a ledger that differs, a tampered receipt, a signature no key
     checks, an unknown rule, a receipt inside its own retention, a manifest
     an older verifier cannot read, and a bounded pack that ends before the
-    receipt covering its gap."""
+    receipt covering its gap. A pack whose first records were retired before
+    a key rotation, on the command line with one key, both and neither
+    (44v)."""
     import contextlib
     import io
     import subprocess
@@ -20533,9 +20822,26 @@ def retirement_self_test():
         return json.dumps({'algorithm': 'ed25519', 'public_key': pub.hex(),
                            'public_key_fingerprint': chain_key_fingerprint(pub)}, sort_keys=True)
 
-    def build(n, receipts, unsigned=()):
+    # The key a later rotation seal hands over to.
+    next_public, next_sign = _ed25519_self_test_keypair(b'\x2b' * 32)
+
+    def admin(action, metadata):
+        return dict(schema_version='v1.3', event_kind='admin_action', model_requested='',
+                    admin_action={'action_type': action, 'actor': 'system:self-test', 'description': action,
+                                  'metadata_json': metadata})
+
+    def rotation_meta():
+        statement = {'format': KEY_ROTATION_FORMAT, 'proxy_id': 'pxy_self_test',
+                     'old_fingerprint': chain_key_fingerprint(public),
+                     'new_fingerprint': chain_key_fingerprint(next_public), 'new_public_key': next_public.hex(),
+                     'new_key_seq': 2, 'rotated_at': '2026-06-01T00:00:00Z'}
+        return json.dumps({'statement': statement, 'signature': sign(key_rotation_message(statement)).hex()},
+                          sort_keys=True)
+
+    def build(n, receipts, unsigned=(), rotate_at=None):
         """`receipts` maps a sequence to (first, last, store, extra) for a
-        receipt sealed there; every other record is an llm_request."""
+        receipt sealed there; every other record is an llm_request. The key
+        rotates at `rotate_at`: the seal, then the next key's boundary."""
         records, prev, hashes = [], genesis_hash(), {}
         for seq in range(n):
             if seq in receipts:
@@ -20561,13 +20867,16 @@ def retirement_self_test():
                      'timestamp_utc': when, 'model_requested': 'gpt-6-luna', 'action': 'allow',
                      'input_tokens': 1, 'output_tokens': 2}
                 if seq == 0:
-                    r.update(schema_version='v1.3', event_kind='admin_action', model_requested='',
-                             admin_action={'action_type': CHAIN_SIGNING_STARTED, 'actor': 'system:self-test',
-                                           'description': 'boundary', 'metadata_json': boundary_meta(public)})
+                    r.update(admin(CHAIN_SIGNING_STARTED, boundary_meta(public)))
+                elif seq == rotate_at:
+                    r.update(admin(EVIDENCE_KEY_ROTATED, rotation_meta()))
+                elif rotate_at is not None and seq == rotate_at + 1:
+                    r.update(admin(CHAIN_SIGNING_STARTED, boundary_meta(next_public)))
             r['sequence_number'], r['previous_hash'] = seq, prev
             r['event_hash'] = recompute_event_hash(r, seq, prev)
             if seq not in unsigned:
-                r['record_sig'] = sign(record_sig_message('proxy', seq, r['event_hash'])).hex()
+                signer = sign if rotate_at is None or seq <= rotate_at else next_sign
+                r['record_sig'] = signer(record_sig_message('proxy', seq, r['event_hash'])).hex()
             prev = hashes[seq] = r['event_hash']
             records.append(r)
         return records
@@ -20721,12 +21030,12 @@ def retirement_self_test():
     # 44l — the command line: exit 0 on the retired pack (never saying
     # complete), 1 on the uncovered gap, 2 with no key, 2 for a ledger on a
     # 1.4 manifest, and 2 from a verifier that does not read 1.6.
-    def cli(kept, manifest, *extra):
+    def cli(kept, manifest, *extra, accept=('--allow-unsigned',)):
         with tempfile.TemporaryDirectory() as tmp:
             d = write(tmp, kept)
             (Path(tmp) / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
             run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
-                                  str(Path(tmp) / 'manifest.json'), '--records', str(d), '--allow-unsigned', *extra],
+                                  str(Path(tmp) / 'manifest.json'), '--records', str(d), *accept, *extra],
                                  capture_output=True, text=True)
             return run.returncode, run.stdout + run.stderr
 
@@ -20751,6 +21060,31 @@ def retirement_self_test():
           'the command line exits 0 on a retired prefix and never says complete, 1 on an uncovered gap, 2 when '
           'no key checks the receipt, and 2 for a ledger an older manifest version or verifier cannot read',
           f'{code_ok} {code_gap} {code_nokey} {code_old} {older} {out_ok[-1500:]}')
+
+    # 44v — the key rotated at 13, and the record that announced the first
+    # key was retired with 0..9. With only the new key, 10..13 (the receipt
+    # among them) are under a key nobody pinned: cannot evaluate, with their
+    # count and their key's fingerprint, whether or not an unsigned pack is
+    # accepted. The old key beside it checks them; the old key alone fails.
+    rotated = build(17, {10: (0, 9, 'local_chain', {})}, rotate_at=13)
+    kept, manifest = pack(rotated, range(10, 17))
+    new_key = ['--gateway-key', next_public.hex()]
+    code_new, out_new = cli(kept, manifest, *new_key)
+    code_strict, out_strict = cli(kept, manifest, *new_key, accept=())
+    code_both, out_both = cli(kept, manifest, *new_key, *key)
+    code_old, out_old = cli(kept, manifest, *key)
+    code_none, out_none = cli(kept, manifest)
+    unread = '\nCANNOT EVALUATE: 4 record signature(s) were not checked (seq=10..13)'
+    named = f'the chain names that key as {chain_key_fingerprint(public)}'
+    check('44v', code_new == code_strict == code_none == EXIT_CANNOT_EVALUATE
+          and all(unread in o and named in o and 'FAIL' not in o and 'does not support part of this pack' not in o
+                  for o in (out_new, out_strict, out_none))
+          and 'CANNOT EVALUATE retirement seq=10: its record_sig was not checked' in out_new
+          and code_both == EXIT_OK and 'checked, the newest under the pinned key; chain_signing_started' in out_both
+          and code_old == EXIT_FAIL and 'the chain was re-signed under another key' in out_old,
+          'a pack that starts before a rotation exits 2 with only the new key pinned and says how many signatures '
+          'no key checked and which key would; 0 with both keys, 1 with the old key alone',
+          f'{code_new} {code_strict} {code_both} {code_old} {code_none}\n{out_new}\n{out_both}\n{out_old}\n{out_none}')
 
     check('44m', 'retention-retirement-v1' in VERIFIER_CAPABILITIES,
           'VERIFIER_CAPABILITIES advertises retention-retirement-v1')
@@ -21152,7 +21486,11 @@ def gateway_evidence_key_self_test():
     (38s), the same with another key of the project attested (38t), a key
     that signs with no attestation and no stop seal (38u), a signed head with
     no organization or project under a reader-pinned key (38v), and the
-    record entries of a signed OCSF manifest (38w)."""
+    record entries of a signed OCSF manifest (38w). Whose signatures a chain
+    holds: a chain signed only by a key it says was held back (38z), a pinned
+    key held back and later approved (38aa), a run that starts before a
+    rotation (38ab), the signatures that still fail (38ac), a stop seal no
+    key checked (38ad), and a gateway that never announced its key (38ae)."""
     import contextlib
     import gzip
     import io
@@ -21698,6 +22036,102 @@ def gateway_evidence_key_self_test():
               'a fresh incarnation\'s first-boot signatures under key_seq 1 are reported as not attested once the key '
               'is approved as key_seq 4 (exit 0); a head past first_sequences naming 1 fails; an early OCSF manifest '
               'is not attested (cannot evaluate), never failed', f'{out}\n{late_out}\n{ocsf_status}')
+
+        # 38z and on: whose signatures a chain holds. `signatures` reads any
+        # run of records as the walk does, wherever it starts.
+        def signatures(records, *pins):
+            walked = RecordSignatureWalk([k[0] for k in pins])
+            found = [f"FAIL seq={r['sequence_number']}: {p}" for r in records
+                     for p in walked.check(r['sequence_number'], r)]
+            problems, lines = walked.finish()
+            return not (found or problems), '\n'.join(found + problems + lines + [str(walked.unchecked_reason())])
+
+        # 38z — a chain signed only by a stranger's key that ends by saying
+        # that key was held back: no record is signed by the pinned key.
+        stranger = held[:5]
+        code, out = cli(pack(stranger, manifest_for(stranger)), '--gateway-key', key_a[0].hex(), '--allow-unsigned')
+        passed, later_out = signatures(held, key_a)
+        check('38z', code == EXIT_FAIL and not passed
+              and 'FAIL signatures: no record is signed by the pinned chain signing key' in out
+              and 'no record is signed by the pinned chain signing key' in later_out
+              and 'the newest under the pinned key' not in out + later_out,
+              'a chain signed only by a key it says was held back fails under another pinned key', out + later_out)
+
+        # 38aa — key A, then key B, held back and later approved: B signs
+        # again, and is the pinned key. The same chain while B is held back
+        # is still A's.
+        approved_chain = build([
+            (None, None), (boundary(key_a, 1), key_a), (None, key_a),
+            (seal(EVIDENCE_KEY_LOST, {'expected_fingerprint': fp(key_a[0]), 'found': 'missing',
+                                      'found_fingerprint': None}), None),
+            (boundary(key_b, 2), key_b), (None, key_b), (stop, key_b), (None, None),
+            (boundary(key_b, 2, reason='attested'), key_b), (None, key_b)])
+        passed, out = signatures(approved_chain, key_b)
+        waiting_passed, waiting_out = signatures(approved_chain[:8], key_a)
+        other_passed, other_out = signatures(approved_chain, key_x)
+        check('38aa', passed and 'checked, the newest under the pinned key;' in out
+              and waiting_passed and '3 under a key held back pending acknowledgement, set aside' in waiting_out
+              and not other_passed and 'the chain was re-signed under another key' in other_out,
+              'a pinned key that was held back and approved verifies; a held-back key is set aside and counted while '
+              'the pinned key signed before it', out + waiting_out + other_out)
+
+        # 38ab — a run that starts before a rotation (its first records were
+        # retired), read with only the new key: the old key's signatures are
+        # left unchecked, counted, and their key named. With both, checked.
+        passed, out = signatures(chain[2:], key_b)
+        both_passed, both_out = signatures(chain[2:], key_a, key_b)
+        old_passed, old_out = signatures(chain[2:], key_a)
+        no_key_passed, no_key_out = signatures(chain[2:])
+        unchecked = '2 record signature(s) were not checked (seq=2..3)'
+        check('38ab', passed and 'checked, the newest under the pinned key; 2 not checked' in out
+              and all(unchecked in o and f'the chain names that key as {fp(key_a[0])}' in o for o in (out, no_key_out))
+              and both_passed and 'not checked' not in both_out and no_key_passed
+              and not old_passed and 'the chain was re-signed under another key' in old_out,
+              'signatures from before a rotation, whose key the run does not announce and nobody pinned, are counted '
+              'as not checked and their key is named', out + both_out + old_out + no_key_out)
+
+        # 38ac — what stays a failure: a key never announced in a chain read
+        # from its first record; another key after the pinned one signed; a
+        # wrong key; earlier signatures no announcement follows.
+        unannounced = build([(None, key_a), (None, key_a), (boundary(key_b, 2), key_b), (None, key_b)])
+        passed, out = signatures(unannounced, key_b)
+        stray = build([(boundary(key_a, 1), key_a), (None, key_a), (None, key_x), (boundary(key_a, 1), key_a)])
+        stray_passed, stray_out = signatures(stray[1:], key_a)
+        wrong_passed, wrong_out = signatures(simple[2:], key_x)
+        tail_passed, tail_out = signatures(chain[2:4], key_b)
+        check('38ac', not passed and 'FAIL seq=0: record_sig does not verify' in out
+              and not stray_passed and 'FAIL seq=2: record_sig does not verify' in stray_out
+              and not wrong_passed and 'record_sig of seq=2..4 verifies under no pinned key' in wrong_out
+              and not tail_passed and 'record_sig of seq=2..3 verifies under no pinned key' in tail_out
+              and 'no record_sig in this pack verified' in wrong_out,
+              'an unannounced key in a chain read from its first record, another key after the pinned one, a wrong '
+              'key and earlier signatures no announcement follows still fail',
+              out + stray_out + wrong_out + tail_out)
+
+        # 38ad — a stop seal no key checked: the records after it may be
+        # unsigned, and it holds back no key.
+        unchecked_stop = build([(None, None), (None, key_x), (stop, key_x), (None, None), (boundary(key_b, 2), key_b),
+                                (None, key_b)])
+        passed, out = signatures(unchecked_stop[1:], key_b)
+        other_passed, other_out = signatures(unchecked_stop[1:], key_a)
+        check('38ad', passed and '2 not checked' in out
+              and 'unsigned after evidence_key_signing_stopped at seq=2: 1 record(s) seq=3' in out
+              and not other_passed and 'the chain was re-signed under another key' in other_out,
+              'a stop seal signed by a key nobody checked accepts the unsigned records after it and holds back no '
+              'key', out + other_out)
+
+        # 38ae — a gateway that announces no key: with none given, nothing
+        # says whose signatures these are. Its key makes the pack verify.
+        silent_chain = build([(None, key_a)] * 3)
+        silent_root = pack(silent_chain, manifest_for(silent_chain))
+        code, out = cli(silent_root, '--allow-unsigned')
+        key_code, key_out = cli(silent_root, '--gateway-key', key_a[0].hex(), '--allow-unsigned')
+        check('38ae', code == EXIT_CANNOT_EVALUATE and key_code == EXIT_OK
+              and '\nCANNOT EVALUATE: all 3 events recompute and link, but 3 record signature(s) were not checked '
+                  '(seq=0..2)' in out and "Pass the gateway's evidence key with --gateway-key" in out
+              and 'does not support part of this pack' not in out + key_out,
+              'signatures under a key the pack never announces exit 2 with no key given, and 0 with it',
+              out + key_out)
 
     check('38r', 'gateway-evidence-key-v1' in VERIFIER_CAPABILITIES,
           'VERIFIER_CAPABILITIES advertises gateway-evidence-key-v1')
@@ -22481,6 +22915,27 @@ def retention_policy_self_test():
           "chain id reaches a bucket receipt's span; a hold on another run's chain does not",
           f'{by_name} {by_internal} {by_other}')
 
+    # 47t — a hold on the whole internal chain (`proxy`, no sequences)
+    # reaches the v2 chains that chain's records go on in, whichever scope,
+    # route or run they name. A hold on its sequences names records of that
+    # chain alone, one on the other internal chain names other records, and a
+    # collector's chain goes on from none.
+    def v2_overlap(hold_chain, chain, sequences=None):
+        hold = dict(hold_id='hold-lane', reason_code='litigation', chain_id=hold_chain, sequences=sequences,
+                    occurred=None)
+        return retention_hold_overlap(hold, {chain, f'{chain}.run_run-1'}, 1, 9,
+                                      _utc_instant('2026-01-01T00:00:01Z'), _utc_instant('2026-01-01T00:00:09Z'))
+
+    reached = [v2_overlap('proxy', c) for c in ('s.scope-a.proxy', 'r.route-1.0.proxy', 'g.proxy')]
+    reached.append(v2_overlap('shadow', 'g.shadow'))
+    reached.append(v2_overlap('s.scope-a.proxy.run_run-1', 's.scope-a.proxy', dict(first=5, last=7)))
+    clear = [v2_overlap('proxy', 's.scope-a.proxy', dict(first=5, last=7)), v2_overlap('shadow', 's.scope-a.proxy'),
+             v2_overlap('proxy', 'g.shadow'), v2_overlap('s.scope-b.proxy', 's.scope-a.proxy'),
+             v2_overlap('proxy', 'c.conn-1.scope-a.proxy')]
+    check('47t', all(reached) and not any(clear),
+          'a hold on a whole internal chain reaches the v2 chains its records go on in, and a hold on its sequences '
+          "or on another chain does not", f'{reached} {clear}')
+
     # 47j — the schedule decreases: inside a revision; a later revision with
     # less retention than the earlier one; and one whose schedule does not
     # begin with the earlier one's.
@@ -22714,7 +23169,8 @@ def retention_policy_self_test():
 #   control-plane/system-manifests/, system-coverage/, bindings/
 #                                  statements the control plane signs with
 #                                  the cell's attestation key
-#   transitions/                   transition records the evidence key signs
+#   transitions/                   copies of transition statements, when given;
+#                                  the chains' own records carry them
 #   evidence-keys/attestations.json the version-2 attestations of the keys
 #                                  that sign the roots and transitions
 # The control plane's system manifest says which keys belong to the system,
@@ -23004,6 +23460,542 @@ def verify_p256_statement(envelope, pins, fmt):
     return statement, None
 
 
+RUN_HEAD_MEMBERS = {'run_id', 'chain_id', 'head_sequence', 'head_event_hash'}
+
+
+def run_head_problem(head):
+    """None when `head` names a head of a v2 chain in a run as a gateway
+    seals one (chain_opened's `follows`, chain_resumed's `left`): exactly the
+    four members, a run id, a v2 chain id, a count and 64 lowercase hex; else
+    the problem."""
+    if not isinstance(head, dict) or set(head) != RUN_HEAD_MEMBERS or not _is_count(head['head_sequence']):
+        return f"it is not exactly {', '.join(sorted(RUN_HEAD_MEMBERS))}"
+    if not (isinstance(head['run_id'], str) and _v2_id(head['run_id'])):
+        return 'its run_id is not 1 to 64 of [A-Za-z0-9_-]'
+    problem = v2_chain_id_problem(head['chain_id'])
+    if problem:
+        return f'its chain_id {problem}'
+    if not (isinstance(head['head_event_hash'], str) and re.fullmatch(r'[0-9a-f]{64}', head['head_event_hash'])):
+        return 'its head_event_hash is not 64 lowercase hex'
+    return None
+
+
+def _admin_metadata(event, action):
+    """(metadata, None) of a record that is the admin action `action`,
+    (None, problem) when it does not parse, (None, None) for another record."""
+    admin = event.get('admin_action') if isinstance(event, dict) else None
+    if not isinstance(admin, dict) or admin.get('action_type') != action:
+        return None, None
+    try:
+        metadata = json.loads(admin.get('metadata_json') or '{}')
+    except (ValueError, TypeError) as exc:
+        return None, f'the {action} metadata does not parse ({exc})'
+    if not isinstance(metadata, dict):
+        return None, f'the {action} metadata is not a JSON object'
+    return metadata, None
+
+
+def chain_opened_names_problem(event):
+    """None when the record is not a chain_opened, or names its own chain and
+    that chain's registry key; else the problem."""
+    metadata, problem = _admin_metadata(event, CHAIN_OPENED)
+    if metadata is None:
+        return problem
+    a = event.get('attribution') if isinstance(event.get('attribution'), dict) else {}
+    chain_id = a.get('chain_id')
+    if (metadata.get('chain_id') != chain_id or v2_chain_id_problem(chain_id) is not None
+            or metadata.get('registry_key') != v2_registry_key(chain_id)):
+        return 'the chain_opened names another chain'
+    return None
+
+
+def chain_opened_follows(event):
+    """Evidence format v2 C2: (head or None, problem or None) of the
+    `follows` of a v2 chain's chain_opened, the head the gateway's run before
+    left in the same chain. None for a record that is not a chain_opened, for
+    `null` (its store held no earlier run of the chain) and for a record
+    sealed before the member existed, which says nothing either way."""
+    metadata, problem = _admin_metadata(event, CHAIN_OPENED)
+    if metadata is None or metadata.get('follows') is None:
+        return None, problem
+    head = metadata['follows']
+    problem = run_head_problem(head)
+    if problem:
+        return None, f'follows: {problem}'
+    a = event.get('attribution') if isinstance(event.get('attribution'), dict) else {}
+    if head['chain_id'] != a.get('chain_id'):
+        return None, 'it follows another chain'
+    if head['run_id'] == a.get('run_id'):
+        return None, 'it follows its own run'
+    return head, None
+
+
+TRANSITION_KINDS = ('bind', 'move', 'merge')
+
+
+def stated_transition(event):
+    """Evidence format v2 C4: (stated, None) of the transition a v2 chain's
+    `chain_transition` record carries: a route that was bound or moved, or a
+    draft AI system merged into another. The rules, in the order the gateway's
+    own walk checks them (`stated_transition` in meilynx-audit): the statement
+    is of the record's organization, cell, sealer and run; its kind is one a
+    gateway seals; its id is the one its binding and route give; it names the
+    record's own chain, in clear; and a route's provisional chain carries only
+    the bind that ends it. (None, problem) when it does not hold, (None, None)
+    for any other record. The record walk checks its signature."""
+    metadata, problem = _admin_metadata(event, CHAIN_TRANSITION)
+    if metadata is None:
+        return None, 'does not parse' if problem else None
+    st, a = metadata.get('statement'), event.get('attribution')
+    if not isinstance(st, dict) or st.get('format') != TRANSITION_FORMAT or not isinstance(a, dict):
+        return None, 'is not a transition statement'
+    for member in ('org_id', 'cell_id', 'sealer_id', 'run_id'):
+        if not isinstance(st.get(member), str) or st[member] != a.get(member):
+            return None, f'names another {member}'
+    kind, ident = st.get('kind'), st.get('transition_id')
+    if kind not in TRANSITION_KINDS:
+        return None, 'is of no kind a gateway seals'
+    if _hex32(ident) is None:
+        return None, 'has no transition_id'
+    authority = st['authority'].get('binding_statement_sha256') if isinstance(st.get('authority'), dict) else None
+    if _hex32(authority) is None:
+        return None, 'names no binding as its authority'
+    if isinstance(st.get('route_id'), str) and ident != transition_id_of(authority, st['route_id']):
+        return None, 'has another id than its binding and route give'
+    left, joined = st.get('from'), st.get('to')
+
+    def hidden(side):  # A move shows one side only: the other is a commitment to its head.
+        return kind == 'move' and isinstance(side, dict) and _hex32(side.get('commitment')) is not None
+
+    if isinstance(left, list) and len(left) <= 1 and (left or kind != 'move'):
+        problem = run_head_problem(left[0]) if left else None
+        if problem:
+            return None, f'leaves a head: {problem}'
+        left = left[0] if left else None
+    elif hidden(left):
+        left = None
+    else:
+        return None, 'does not say which chain it leaves'
+    to = joined.get('chain_id') if isinstance(joined, dict) else None
+    if not isinstance(to, str) and not hidden(joined):
+        return None, 'does not say which chain it joins'
+    if kind == 'move' and left is not None and to is not None:
+        return None, 'names both sides of a move'
+    chain_id = a.get('chain_id')
+    leaves_here = left is not None and left['chain_id'] == chain_id
+    if not leaves_here and to != chain_id:
+        return None, 'names other chains than its own'
+    closes = isinstance(chain_id, str) and chain_id.startswith('r.')
+    if closes and not (kind == 'bind' and leaves_here):
+        return None, 'is not the bind that ends a provisional chain'
+    try:
+        message = TRANSITION_FORMAT.encode('ascii') + b'\x00' + jcs_dumps(st).encode('utf-8')
+    except ValueError as exc:
+        return None, f'has no RFC 8785 form ({exc})'
+    return {'statement': st, 'signature': metadata.get('signature'), 'message': message, 'kind': kind, 'id': ident,
+            'authority': authority, 'from': left, 'to': to, 'closes': closes}, None
+
+
+def transition_head_problem(stated, chain, seq, previous_hash):
+    """Why the head a transition sealed at `seq` of `chain` gives for that
+    chain in its own run is not the record before it, else None."""
+    left = stated['from']
+    if left is None or (left['chain_id'], left['run_id']) != (chain['chain_id'], chain['run_id']):
+        return None
+    if left['head_sequence'] + 1 == seq and left['head_event_hash'] == previous_hash:
+        return None
+    return 'leaves the chain at another head than the record before it'
+
+
+def stated_return_of(event):
+    """Evidence format v2 C9: ({run_id, left}, None) of a v1 chain's
+    chain_resumed, the signed statement that the gateway returned to v1 from
+    a v2 run: the run it left, a reason of the closed set, the head it left in
+    a scope's chain (or null, when no run opened that chain) and the key that
+    signs from there. (None, problem) when it states no return, (None, None)
+    for any other record. The record walk checks its signature."""
+    metadata, problem = _admin_metadata(event, CHAIN_RESUMED)
+    if metadata is None:
+        return None, problem
+    if not (isinstance(metadata.get('run_id'), str) and _v2_id(metadata['run_id'])):
+        return None, 'the chain_resumed names no run'
+    if metadata.get('reason') not in RETURN_REASONS:
+        return None, 'the chain_resumed gives no reason this verifier knows'
+    if 'left' not in metadata:
+        return None, 'the chain_resumed says nothing of the head it left'
+    left = metadata['left']
+    if left is not None:
+        problem = run_head_problem(left)
+        if problem:
+            return None, f"the chain_resumed's left: {problem}"
+        if not left['chain_id'].startswith('s.'):
+            return None, "the chain_resumed names a head that is not a scope chain's"
+    return {'run_id': metadata['run_id'], 'left': left}, None
+
+
+CONTINUE_BINDING_KIND = 'continue'
+_V1_HEAD_MEMBERS = {'run_id', 'chain_id', 'head_sequence', 'head_event_hash'}
+
+
+def continue_binding_problem(envelope, pins, org_id, into, v1_head=None):
+    """Evidence format v2 C2, C4, C9: None when `envelope` is a
+    `continue` binding a scope chain's chain_opened may carry, else why not.
+    The rules, in order, as contracts/evidence-v2/reference.py states them
+    and the gateway checks them: the statement's SHA-256; the key (one of the
+    attestation keys pinned, else the public_key_jwk it names, which must be
+    the key key_id names); the ECDSA P-256 signature over its RFC 8785
+    bytes; format and kind; organization; `into` (the chain it opens, and
+    its run); `continues` (a v1 head, and `v1_head` when the caller holds
+    one); both sides open to the scope of the chain it opens. Without pins
+    the binding is shown whole, not shown to be the cell's."""
+    if not isinstance(envelope, dict) or not isinstance(envelope.get('statement'), dict):
+        return 'carries no statement'
+    statement = envelope['statement']
+    try:
+        canonical = jcs_dumps(statement).encode('utf-8')
+    except ValueError as exc:
+        return f'the statement has no RFC 8785 form ({exc})'
+    if envelope.get('sha256') != hashlib.sha256(canonical).hexdigest():
+        return "sha256 is not the SHA-256 of the statement's JCS bytes"
+    key_id = envelope.get('key_id')
+    named = None
+    if envelope.get('public_key_jwk') is not None:
+        try:
+            named = load_attestation_pin(json.dumps(envelope['public_key_jwk']), 'public_key_jwk')
+        except (ValueError, TypeError, KeyError, binascii.Error) as exc:
+            return f'public_key_jwk: {exc}'
+        if named[1] != key_id:
+            return 'public_key_jwk is not the key key_id names'
+    if pins:
+        key = next((p for p in pins if p[1] == key_id), None)
+        if key is None:
+            return "signed by a key that is not the cell's attestation key"
+    elif named is None:
+        return 'names no key and none is pinned'
+    else:
+        key = named
+    try:
+        raw = base64.b64decode(envelope.get('signature') or '', validate=True)
+    except (binascii.Error, ValueError, TypeError):
+        raw = b''
+    if len(raw) != 64 or not ecdsa_verify(P256, key[0], hashlib.sha256(canonical).digest(),
+                                          int.from_bytes(raw[:32], 'big'), int.from_bytes(raw[32:], 'big')):
+        return "the signature does not verify under the cell's attestation key"
+    if statement.get('format_version') != BINDING_FORMAT or statement.get('kind') != CONTINUE_BINDING_KIND:
+        return 'not a continue binding'
+    if statement.get('org_id') != org_id:
+        return 'a binding of another organization'
+    if statement.get('into') != into:
+        return 'continues into another chain or run'
+    head = statement.get('continues')
+    if (not isinstance(head, dict) or set(head) != _V1_HEAD_MEMBERS or not _is_count(head.get('head_sequence'))
+            or (v1_head is not None and head != v1_head)):
+        return 'names another v1 head (chain, run, sequence or hash)'
+    chain_id = into.get('chain_id') if isinstance(into, dict) else None
+    parts = chain_id.split('.') if isinstance(chain_id, str) else []
+    if len(parts) != 3 or parts[0] != 's' or parts[2] != 'proxy' or not parts[1]:
+        return 'continues into a chain that is not a scope chain'
+    scope = parts[1]
+    openings = envelope.get('openings')
+    for side in ('from', 'to'):
+        o = openings.get(side) if isinstance(openings, dict) else None
+        try:
+            opens = (isinstance(o, dict) and o.get('subject') == scope and isinstance(statement.get(side), dict)
+                     and binding_side_commitment(o.get('salt', ''), scope) == statement[side].get('commitment'))
+        except (ValueError, TypeError):
+            opens = False
+        if not opens:
+            return f"its {side} side does not open to the chain's scope"
+    return None
+
+
+def chain_opened_continues(event, pins=None):
+    """(binding envelope or None, problem or None) of a v2 chain's record at
+    sequence 0: its chain_opened's `continues`, checked by
+    continue_binding_problem into the chain and run the record's attribution
+    names and of its organization, naming a v1 chain of the same run. A
+    record that is not a chain_opened, or one whose `continues` is null,
+    continues nothing."""
+    admin = event.get('admin_action') if isinstance(event, dict) else None
+    if not isinstance(admin, dict) or admin.get('action_type') != 'chain_opened':
+        return None, None
+    try:
+        metadata = json.loads(admin.get('metadata_json') or '{}')
+    except (ValueError, TypeError) as exc:
+        return None, f'the chain_opened metadata does not parse ({exc})'
+    envelope = metadata.get('continues') if isinstance(metadata, dict) else None
+    if envelope is None:
+        return None, None
+    a = event.get('attribution') if isinstance(event.get('attribution'), dict) else {}
+    into = {'run_id': a.get('run_id'), 'chain_id': a.get('chain_id')}
+    problem = continue_binding_problem(envelope, pins, a.get('org_id'), into)
+    if problem:
+        return None, f'the continue binding: {problem}'
+    head = envelope['statement']['continues']
+    if head['run_id'] != a.get('run_id'):
+        return None, 'the continue binding names a v1 head of another run'
+    if v2_chain_id_problem(head['chain_id']) is None:
+        return None, 'the continue binding names a v2 chain; a cutover continues a v1 chain'
+    return envelope, None
+
+
+def _pack_record(pack, seq):
+    """A walked pack's record at `seq`, or None when it lacks it."""
+    if seq not in pack['records']:
+        try:
+            record = json.loads(local_fetcher(pack['dir'] / 'records', report=lambda _line: None)(seq))
+        except Exception:  # A record the pack lacks or cannot read: its own walk reports it.
+            record = None
+        pack['records'][seq] = record if isinstance(record, dict) else None
+    return pack['records'][seq]
+
+
+def _records_after(pack, seq):
+    """The sequences a walked pack holds after `seq` that are not retirement
+    receipts: a receipt may follow a chain's head, any other record moves it."""
+    return [s for s in pack['seqs'] if s > seq
+            and (_pack_record(pack, s) or {}).get('retention_retirement') is None]
+
+
+def _run_pack(packs, run_id, chain_id):
+    """The package's chain pack of `chain_id` in `run_id`, or None."""
+    return next((p for p in packs if p['v2'] and p['chain'].get('chain_id') == chain_id
+                 and p['chain'].get('run_id') == run_id), None)
+
+
+def run_head_ended(packs, head):
+    """(whether compared, problem or None) of `head` against the package's
+    chain pack of that run: it is where the chain ended, so the record at its
+    sequence has its hash and only retirement receipts follow it. Not compared
+    without that pack, or when the pack does not hold the record."""
+    pack = _run_pack(packs, head['run_id'], head['chain_id'])
+    if pack is None or not pack['seqs']:
+        return False, None
+    seq = head['head_sequence']
+    if _records_after(pack, seq):
+        return True, (f"sequence {seq} of run {head['run_id']}, which is not where that run's chain ended "
+                      f"({pack['label']})")
+    held = _pack_event_hash(pack, seq)
+    if held is None:
+        if seq > pack['seqs'][-1] and pack['manifest'].get('claim', {}).get('scope') == CLAIM_CHAIN_TO_HEAD:
+            return True, (f"sequence {seq} of run {head['run_id']}, past where that run's chain ended "
+                          f"({pack['label']})")
+        return False, None
+    if held != head['head_event_hash']:
+        return True, f"a head that is not run {head['run_id']}'s record at sequence {seq} ({pack['label']})"
+    return True, None
+
+
+def check_follows(pkg, packs):
+    """C2: the head each chain_opened's `follows` names is where the
+    gateway's run before ended in the same chain, when the package carries
+    that run's chain pack. Without it, the line says so."""
+    for pack in packs:
+        if not pack['v2'] or 0 not in pack['seqs']:
+            continue
+        head, problem = chain_opened_follows(_pack_record(pack, 0))
+        if problem or head is None:  # The pack's own walk fails on the problem.
+            continue
+        compared, problem = run_head_ended(packs, head)
+        if problem:
+            pkg.fail(f"{pack['label']}: its chain_opened follows {problem}")
+        elif compared:
+            pkg.notes.append(f"FOLLOWS {pack['label']}: follows run {head['run_id']}, which ended at sequence "
+                             f"{head['head_sequence']}")
+        else:
+            pkg.notes.append(f"FOLLOWS {pack['label']}: follows sequence {head['head_sequence']} of run "
+                             f"{head['run_id']}; the package does not hold that record, so the head is not compared")
+
+
+def _chain_transitions(pack):
+    """[(sequence, stated)] of the transitions a walked v2 chain pack's
+    records carry. One that does not hold is left out: the pack's own walk
+    fails on it."""
+    if 'transitions' not in pack:
+        pack['transitions'] = []
+        fetch = local_fetcher(pack['dir'] / 'records', report=lambda _line: None)
+        for seq in pack['seqs'] if pack['v2'] else ():
+            try:
+                record = json.loads(fetch(seq))
+            except Exception:  # A record the pack lacks or cannot read: its own walk reports it.
+                continue
+            stated, _ = stated_transition(record)
+            if stated is not None:
+                pack['transitions'].append((seq, stated))
+    return pack['transitions']
+
+
+def check_transitions(pkg, packs, given):
+    """C4: the transitions `given` (the files under transitions/) with those
+    the chains' own records state, each once, as [(where, statement,
+    fingerprint)]. The head a record names of another chain is that chain's
+    record there, and a route's provisional chain went no further than the
+    bind that left it, when the package holds that chain; else a line says so."""
+    out, seen = list(given), {statement_sha256(st) for _, st, _ in given}
+    for pack in packs:
+        own = (pack['chain'].get('chain_id'), pack['chain'].get('run_id'))
+        for seq, stated in _chain_transitions(pack):
+            where, left = f"{pack['label']} seq={seq}", stated['from']
+            digest = statement_sha256(stated['statement'])
+            if digest not in seen:
+                seen.add(digest)
+                out.append((where, stated['statement'], stated['statement'].get('key_fingerprint')))
+            if left is None or (left['chain_id'], left['run_id']) == own:
+                continue
+            head = f"sequence {left['head_sequence']} of chain {left['chain_id']} in run {left['run_id']}"
+            held = _run_pack(packs, left['run_id'], left['chain_id'])
+            got = _pack_event_hash(held, left['head_sequence']) if held is not None and held['seqs'] else None
+            if got is None:
+                if (held is not None and held['seqs'] and left['head_sequence'] > held['seqs'][-1]
+                        and held['manifest'].get('claim', {}).get('scope') == CLAIM_CHAIN_TO_HEAD):
+                    pkg.fail(f"{where}: the transition leaves {head}, past where that chain ends ({held['label']})")
+                else:
+                    pkg.notes.append(f"TRANSITION {where}: {stated['kind']} from {head}; the package does not hold "
+                                     f"that record, so the head is not compared")
+                continue
+            if got != left['head_event_hash']:
+                pkg.fail(f"{where}: the transition leaves {head} at another hash than its record there "
+                         f"({held['label']})")
+                continue
+            later = _records_after(held, left['head_sequence'])
+            ending = [s for s, t in _chain_transitions(held) if t['closes'] and t['id'] == stated['id']]
+            if stated['kind'] == 'bind' and later != ending:
+                pkg.fail(f"{where}: the transition leaves {head}, and that chain goes on past it with no record of "
+                         f"the same bind ({held['label']})")
+                continue
+            pkg.notes.append(f"TRANSITION {where}: {stated['kind']} from {head}, as {held['label']} holds it")
+    return out
+
+
+def check_listed_transitions(pkg, root, key, value, run_id, by_chain):
+    """C5: the transitions a key's value lists, and the one it says closed a
+    chain, are those the key's chains state up to the heads it lists."""
+    at = f"{root['rel']}: key {key} at root seq={root['statement']['registry_seq']}"
+    stated, whole = set(), True
+    for entry in value['chains']:
+        head = entry.get('head') if isinstance(entry, dict) else None
+        found = by_chain.get((entry.get('chain_id'), run_id)) if isinstance(head, dict) else None
+        if isinstance(entry, dict) and head is None:
+            continue
+        if not found or not found[0]['passed'] or not _is_count(head.get('sequence')):
+            return  # check_listed_chain says what is wrong with the chain
+        held = [(s, t) for s, t in _chain_transitions(found[0]) if s <= head['sequence']]
+        whole = whole and found[0]['seqs'][:1] == [0] and not found[0]['manifest'].get('retirements')
+        stated |= {t['id'] for _, t in held}
+        closing = next((t['id'] for _, t in held if t['closes']), None)
+        if entry.get('closed_by') != closing and (whole or closing is not None):
+            pkg.fail(f"{at} says transition {entry.get('closed_by')} closed chain {entry['chain_id']}, whose records "
+                     f"say {closing}")
+    listed = value.get('transitions')
+    if not isinstance(listed, list) or not all(isinstance(t, str) for t in listed):
+        pkg.fail(f'{at} lists no transitions member')
+        return
+    for ident in sorted(stated - set(listed)):
+        pkg.fail(f'{at} does not list transition {ident}, which a record of its chains states')
+    if whole:
+        for ident in sorted(set(listed) - stated):
+            pkg.fail(f'{at} lists transition {ident}, which no record of its chains states')
+
+
+def stated_return_problem(packs, statement, chain_id, run_id):
+    """(whether compared, problem or None): whether the v1 record `statement`,
+    the first after a v1 head that `chain_id` in `run_id` continues, states a
+    signed return from that run, or from a later run whose chain follows it."""
+    stated, problem = stated_return_of(statement)
+    if problem:
+        return True, problem
+    if stated is None:
+        return True, 'it states no return from evidence format v2'
+    key, problem = boundary_key_of(statement)
+    sig = statement.get('record_sig')
+    v1_chain, seq = record_chain_id(statement), statement.get('sequence_number')
+    if (problem or key is None or not (isinstance(sig, str) and _SIG_HEX_RE.fullmatch(sig)) or not v1_chain
+            or not ed25519_verify(key, record_sig_message(v1_chain, seq, statement.get('event_hash') or ''),
+                                  bytes.fromhex(sig))):
+        return True, 'the return it states is not signed by the key it names'
+    left = stated['left']
+    if left is None:
+        return True, 'the return it states names no head of this chain'
+    if left['chain_id'] != chain_id:
+        return True, f"the return it states left chain {left['chain_id']}"
+    compared, problem = run_head_ended(packs, left)
+    if problem:
+        return True, f'the return it states left {problem}'
+    # From the run left back to this one, by what each chain_opened follows.
+    run, seen = left['run_id'], set()
+    while run != run_id:
+        pack = _run_pack(packs, run, chain_id)
+        opened = _pack_record(pack, 0) if pack is not None and 0 in pack['seqs'] else None
+        if opened is None:
+            return False, None
+        head, problem = chain_opened_follows(opened)
+        seen.add(run)
+        if problem or head is None or head['run_id'] in seen:
+            return True, f'the return it states left run {run}, which does not follow this one'
+        run = head['run_id']
+    return compared, None
+
+
+def check_continues(pkg, packs, pins):
+    """C2, C9: each scope chain whose chain_opened continues a v1
+    chain does so under a continue binding the cell's attestation key signed
+    (one of `pins`), and the v1 chain it names, when the package carries it
+    (a legacy chain pack of that chain id and scope), has the binding's hash
+    at the binding's sequence and nothing after it but retirement receipts,
+    or a signed statement that the gateway returned to v1 from this run or
+    from one that follows it (stated_return_problem). A package without that
+    v1 chain says the head was not compared."""
+    for pack in packs:
+        if not pack['v2'] or 0 not in pack['seqs']:
+            continue
+        record = _pack_record(pack, 0)
+        if record is None:  # The pack's own walk reports a record it cannot read.
+            continue
+        envelope, problem = chain_opened_continues(record, pins)
+        if problem:
+            pkg.fail(f"{pack['label']}: its chain_opened does not continue its v1 chain: {problem}")
+            continue
+        if envelope is None:
+            continue
+        head = envelope['statement']['continues']
+        seq, scope = head['head_sequence'], pack['chain'].get('scope_id')
+        what = f"sequence {seq} of v1 chain {head['chain_id']}"
+        legacy = [p for p in packs if not p['v2'] and p['chain'].get('chain_id') == head['chain_id']
+                  and p['chain'].get('scope_id') == scope]
+        if not legacy:
+            pkg.notes.append(f"CONTINUES {pack['label']}: continues {what} under continue binding "
+                             f"{envelope['sha256']}, signed by the cell's attestation key; the package carries "
+                             f"no chain pack of that v1 chain, so its head is not compared")
+            continue
+        held = [p for p in legacy if _pack_event_hash(p, seq) == head['head_event_hash']]
+        if not held:
+            pkg.fail(f"{pack['label']}: its continue binding names {what} with hash {head['head_event_hash']}, and "
+                     f"no chain pack of that v1 chain ({', '.join(p['label'] for p in legacy)}) has that record "
+                     f"at that sequence")
+            continue
+        v1 = held[0]
+        later = _records_after(v1, seq)
+        returned = ''
+        if later:
+            # Records between them that a receipt retired may hold the
+            # statement: the v1 pack's own walk judges that gap.
+            whole = all(s in v1['seqs'] for s in range(seq + 1, later[0]))
+            compared, problem = (stated_return_problem(packs, _pack_record(v1, later[0]) or {},
+                                                       pack['chain'].get('chain_id'), pack['chain'].get('run_id'))
+                                 if whole else (False, None))
+            if problem:
+                pkg.fail(f"{pack['label']}: v1 chain {head['chain_id']} ({v1['label']}) has {len(later)} record(s) "
+                         f"after sequence {seq}, the head its continue binding names: at sequence {later[0]}, {problem}")
+                continue
+            returned = (f"; the gateway states its return to v1 at sequence {later[0]}" if whole else
+                        f"; the records from sequence {seq + 1} to {later[0] - 1} are retired, so its return to v1 is "
+                        f"not compared")
+            if whole and not compared:
+                returned += ', from a run whose chain pack the package does not hold, so that head is not compared'
+        pkg.notes.append(f"CONTINUES {pack['label']}: continues {what} ({v1['label']}) at its head, under continue "
+                         f"binding {envelope['sha256']} signed by the cell's attestation key{returned}")
+
+
 class SystemPackage:
     """The findings of one system package check, by verdict."""
 
@@ -23099,19 +24091,14 @@ def walk_scope_packs(pkg, args):
         chain = sub_manifest.get('chain') if isinstance(sub_manifest.get('chain'), dict) else {}
         packs.append({'label': label, 'dir': sub, 'manifest': sub_manifest, 'chain': chain,
                       'v2': sub_manifest.get('hash_version') == RECORD_V2_SCHEMA_VERSION, 'seqs': seqs,
-                      'passed': code in (EXIT_OK, EXIT_UNSIGNED, EXIT_COVERAGE_NOT_ESTABLISHED), 'hashes': {}})
+                      'passed': code in (EXIT_OK, EXIT_UNSIGNED, EXIT_COVERAGE_NOT_ESTABLISHED), 'records': {}})
     return packs
 
 
 def _pack_event_hash(pack, seq):
     """The event_hash of a walked pack's record at `seq`, or None."""
-    if seq not in pack['hashes']:
-        try:
-            record = json.loads(local_fetcher(pack['dir'] / 'records', report=lambda _line: None)(seq))
-            pack['hashes'][seq] = record.get('event_hash') if isinstance(record, dict) else None
-        except Exception:  # A record the pack lacks: the caller reports it.
-            pack['hashes'][seq] = None
-    return pack['hashes'][seq]
+    record = _pack_record(pack, seq)
+    return record.get('event_hash') if record is not None else None
 
 
 def system_keys_of(statement):
@@ -23259,6 +24246,7 @@ def check_bindings(pkg, current, bindings, transitions, system_keys):
     manifest's period is listed by that manifest, and the keys a binding or
     a transition links to the system are the manifest's."""
     scopes = {k.split(':', 1)[1] for k in system_keys if k.startswith('scope:')}
+    sides_of = {}
     for sha, (rel, st, envelope) in sorted(bindings.items()):
         if st.get('org_id') != pkg.org_id:
             pkg.fail(f"{rel}: a binding of organization {st.get('org_id')!r}")
@@ -23273,6 +24261,7 @@ def check_bindings(pkg, current, bindings, transitions, system_keys):
                 pkg.fail(f'{rel}: the opening of its {side} side does not open the binding\'s commitment')
                 continue
             opened[side] = opening['subject']
+        sides_of[sha] = opened
         if st.get('kind') not in ('bind', 'merge'):
             continue
         # A bind or a merge attributes the other side's history to the
@@ -23310,6 +24299,18 @@ def check_bindings(pkg, current, bindings, transitions, system_keys):
         if isinstance(st.get('route_id'), str) and st.get('transition_id') != transition_id_of(authority,
                                                                                                st['route_id']):
             pkg.fail(f'{rel}: transition_id is not the one its binding and route give')
+        bound = bindings[authority][1]
+        for member in ('kind', 'route_id', 'route_epoch'):
+            if st.get(member) != bound.get(member):
+                pkg.fail(f'{rel}: its {member} is {st.get(member)!r}, and its binding signed {bound.get(member)!r}')
+        for side, subject in sorted(sides_of.get(authority, {}).items()):
+            named = st.get(side)
+            named = named[0] if isinstance(named, list) and named else named
+            named = named.get('chain_id') if isinstance(named, dict) else None
+            wanted = (f"r.{'.'.join(subject.split(':')[1:])}.proxy" if subject.startswith('route:')
+                      else f's.{subject}.proxy')
+            if named is not None and named != wanted:
+                pkg.fail(f'{rel}: its {side} side is chain {named}, and its binding signed {wanted}')
         at = st.get('at')
         sides = (st.get('from') if isinstance(st.get('from'), list) else []) + \
             ([st['to']] if isinstance(st.get('to'), dict) else [])
@@ -23561,6 +24562,7 @@ def check_root_proofs(pkg, root, anchor, proofs, system_keys, sealer_id, run_id,
             continue
         for entry in chains:
             check_listed_chain(pkg, root, key, entry, run_id, by_chain, proven)
+        check_listed_transitions(pkg, root, key, value, run_id, by_chain)
 
 
 def check_listed_chain(pkg, root, key, entry, run_id, by_chain, proven):
@@ -23651,9 +24653,11 @@ def verify_system_package(manifest_path, manifest, args, attestation_pins, chain
                           'system; pass --attestation-key with the cell\'s attestation key to check them')
     else:
         current, bindings, system_keys = check_control_plane(pkg, attestation_pins)
-        transitions = load_transitions(pkg, keys)
+        transitions = check_transitions(pkg, packs, load_transitions(pkg, keys))
         check_bindings(pkg, current, bindings, transitions, system_keys)
         check_runs(pkg, keys, current, packs)
+        check_continues(pkg, packs, attestation_pins)
+        check_follows(pkg, packs)
         for pack in packs:
             if not pack['v2']:
                 scope = pack['chain'].get('scope_id')
@@ -23696,7 +24700,10 @@ def evidence_v2_self_test():
     attribution refused with its reason; a registry presence and absence
     proof checked under their root, and a changed value or a dropped sibling
     refused; a project id in an earlier manifest or head read as its scope
-    id; the capabilities and version advertised."""
+    id; the capabilities and version advertised; the head a run follows and
+    the head a return to v1 left read, and refused when malformed; the
+    transition that ends a route's provisional chain read, and refused under
+    another id, in another chain and as a move."""
     ok = True
 
     def check(label, passed, what, detail=''):
@@ -23886,8 +24893,71 @@ def evidence_v2_self_test():
           'a project id in an earlier manifest or chain head reads as its scope id, and a 2.0 manifest naming a '
           'project_id is refused')
     check('49g', {'evidence-format-v2', 'system-package-v1'} <= VERIFIER_CAPABILITIES
-          and VERIFIER_VERSION == '0.25.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
-          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.25.0')
+          and VERIFIER_VERSION == '0.27.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
+          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.27.0')
+
+    # How the runs of one gateway follow each other (C2, C9). The whole set of
+    # accepted and refused shapes is contracts/evidence-v2/run-links.v1.json.
+    chain = 's.0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10.proxy'
+    left = {'run_id': 'run_fx00', 'chain_id': chain, 'head_sequence': 7, 'head_event_hash': 'ab' * 32}
+
+    def sealed(action, metadata, run_id='run_fx01'):
+        return {'schema_version': RECORD_V2_SCHEMA_VERSION, 'event_kind': 'admin.action',
+                'attribution': {'run_id': run_id, 'chain_id': chain},
+                'admin_action': {'action_type': action, 'metadata_json': json.dumps(metadata)}}
+
+    opening = {'chain_id': chain, 'registry_key': 'scope:0b6f8f2e-3a43-4b8b-9b39-1c0f6f3f2a10',
+               'unsigned_reason': 'lost', 'continues': None, 'follows': left}
+    resumed = {'run_id': 'run_fx00', 'reason': 'not_enabled', 'left': left}
+    links_hold = (
+        chain_opened_names_problem(sealed(CHAIN_OPENED, opening)) is None
+        and chain_opened_follows(sealed(CHAIN_OPENED, opening)) == (left, None)
+        and unsigned_opening_of(sealed(CHAIN_OPENED, opening)) == (True, None)
+        and stated_return_of(sealed(CHAIN_RESUMED, resumed)) == ({'run_id': 'run_fx00', 'left': left}, None))
+    links_refused = (
+        chain_opened_follows(sealed(CHAIN_OPENED, opening, run_id='run_fx00'))[1] is not None
+        and chain_opened_follows(sealed(CHAIN_OPENED, dict(opening, follows=dict(left, chain_id='g.proxy'))))[1]
+        is not None
+        and unsigned_opening_of(sealed(CHAIN_OPENED, dict(opening, unsigned_reason='other')))[1] is not None
+        and unsigned_opening_of(sealed(CHAIN_OPENED, dict(opening, public_key='ab' * 32)))[1] is not None
+        and stated_return_of(sealed(CHAIN_RESUMED, dict(resumed, reason='other')))[1] is not None
+        and stated_return_of(sealed(CHAIN_RESUMED, dict(resumed, left=dict(left, chain_id='g.proxy'))))[1] is not None)
+    check('49h', links_hold and links_refused,
+          'a chain_opened names the head its gateway\'s run before left in the same chain, or why no key signs it, and '
+          'a chain_resumed the head a return to v1 left; its own run, another chain, an unknown reason, a key beside '
+          'an unsigned reason and a head outside a scope\'s chain are refused')
+
+    # The transition a bound route leaves in its provisional chain (C4). The
+    # whole set of accepted and refused records is the `sealed` member of
+    # contracts/evidence-v2/transition.v1.json.
+    provisional, authority = 'r.rte_fx01.3.proxy', '07' * 32
+    who = {'org_id': 'org_fx01', 'cell_id': 'cell_fx01', 'sealer_id': 'gw_fx01', 'run_id': 'run_fx01'}
+    bind = dict(who, format=TRANSITION_FORMAT, kind='bind', route_id='rte_fx01', route_epoch='3',
+                transition_id=transition_id_of(authority, 'rte_fx01'),
+                authority={'binding_statement_sha256': authority},
+                to={'chain_id': chain},
+                **{'from': [{'run_id': 'run_fx01', 'chain_id': provisional, 'head_sequence': 4,
+                             'head_event_hash': 'ab' * 32}]})
+
+    def carried(statement, chain_id):
+        return stated_transition({
+            'schema_version': RECORD_V2_SCHEMA_VERSION, 'event_kind': 'admin.action',
+            'attribution': dict(who, chain_id=chain_id),
+            'admin_action': {'action_type': CHAIN_TRANSITION,
+                             'metadata_json': json.dumps({'statement': statement, 'signature': 'cd' * 64})}})
+
+    ends, joins = carried(bind, provisional)[0], carried(bind, chain)[0]
+    transitions_hold = (
+        ends is not None and ends['closes'] and ends['authority'] == authority
+        and joins is not None and not joins['closes'] and joins['to'] == chain
+        and transition_head_problem(ends, {'chain_id': provisional, 'run_id': 'run_fx01'}, 5, 'ab' * 32) is None
+        and transition_head_problem(ends, {'chain_id': provisional, 'run_id': 'run_fx01'}, 6, 'ab' * 32) is not None)
+    transitions_refused = all(carried(changed, chain_id)[1] is not None for changed, chain_id in (
+        (dict(bind, transition_id='ab' * 32), provisional), (dict(bind, run_id='run_fx00'), provisional),
+        (bind, 'r.rte_fx02.0.proxy'), (dict(bind, kind='move'), chain)))
+    check('49i', transitions_hold and transitions_refused,
+          'the transition that binds a route closes its provisional chain at the record before it and leaves the '
+          'scope\'s chain open; another id, another run, another chain and a move that names both sides are refused')
     return ok
 
 
@@ -23936,7 +25006,9 @@ def main():
             "under more than one key. The newest signed record must verify under one of them, and so must "
             "the signed chain heads and a manifest signed under meilynx.evidence.v1; the verdict says the "
             "key was pinned by you, not certified. Without it (and without --attestation-key), record "
-            "signatures are checked under the key the chain itself announces."
+            "signatures are checked under the key the chain itself announces. Signatures under a key the pack "
+            "does not announce before them, and you did not pin, are counted as not checked and the pack exits 2: "
+            "pass that key too."
         ),
     )
     parser.add_argument(
@@ -24380,6 +25452,10 @@ def main():
     retired = {}
     evidence_status = None
     gateway_verdict = None
+    # What no key could check among the record signatures, or None.
+    unchecked_signatures = None
+    signatures = {}
+    stripped_problems = []
     records_dir = Path(args.records) if args.records and Path(args.records).is_dir() else None
     if hash_version not in SUPPORTED_HASH_VERSIONS:
         print(
@@ -24391,16 +25467,16 @@ def main():
         anchor_status = CANNOT_EVALUATE
     else:
         receipts = {}
-        stripped_problems = []
-        signatures = {}
         passed = verify_manifest_with(fetch, manifest, require_manifest_hash=signed, holders=holders,
                                       receipts_out=receipts, records_out=pack_full_records,
                                       stripped=stripped, cannot_evaluate_out=stripped_problems,
                                       stubs=manifest_stubs(manifest), chain_keys=evidence_keys.walk_keys(),
                                       signatures_out=signatures, retired_out=retired,
                                       retention_policies=retention_policies, policy_keys=policy_keys,
+                                      reader_keys=evidence_keys.gateway_keys.values(),
                                       chain_keys_label=('the keys the attestations name'
                                                         if evidence_keys.mode == 'attested' else None))
+        unchecked_signatures = signatures['walk'].unchecked_reason()
         # The gateway evidence key: attestations, evidence-key seals, signed
         # heads and the manifest signature. A pack with none of them, checked
         # without --attestation-key, keeps the record-signature check above.
@@ -24456,7 +25532,9 @@ def main():
     code = final_exit_code(combine_with_anchor_status(combine_with_anchor_status(combine_with_anchor_status(
         combine_with_anchor_status(combine_with_anchor_status(combine_with_anchor_status(chain_status, claim_status),
                                                               source_status), anchor_status),
-        evidence_status or PASSED), witness_status), restored_status), signature_status, bool(args.allow_unsigned))
+        evidence_status or PASSED), witness_status), combine_with_anchor_status(
+            restored_status, CANNOT_EVALUATE if unchecked_signatures else PASSED)), signature_status,
+        bool(args.allow_unsigned))
     # The OCSF export beside the pack. Its verdict
     # combines with the pack's by the same precedence (1 > 2 > 4 > 3 > 0).
     if args.ocsf_export:
@@ -24530,6 +25608,18 @@ def main():
         if witness_status == FAILED:
             print(f"\nFAIL: the pack contradicts a witnessed head, or the witness file is inconsistent "
                   f"(see above).{label}", file=sys.stderr)
+    elif code == EXIT_CANNOT_EVALUATE and unchecked_signatures:
+        # Every other reason for this exit code has its own lines above; a
+        # retirement receipt among these signatures is one of them.
+        verified = f'all {count} events recompute and link{stubbed}, but ' if chain_status == PASSED else ''
+        print(f"\nCANNOT EVALUATE: {verified}{unchecked_signatures}. --allow-unsigned does not accept them.{label}",
+              file=sys.stderr)
+        if gateway_signed and signature_status == CANNOT_EVALUATE:
+            print(f"CANNOT EVALUATE: {NO_PINNED_KEY}. The manifest is signed by a gateway evidence key; pass "
+                  f"--attestation-key (the project's attestation key) or --gateway-key.{label}", file=sys.stderr)
+        if len(stripped_problems) > len(signatures.get('unchecked_receipts', ())):
+            print(f"CANNOT EVALUATE: this verifier does not support part of this pack (see above).{label}",
+                  file=sys.stderr)
     elif code == EXIT_CANNOT_EVALUATE and gateway_signed and signature_status == CANNOT_EVALUATE:
         print(f"\nCANNOT EVALUATE: {NO_PINNED_KEY}. This pack is signed by a gateway evidence key; nothing in it "
               f"can say whose key that is. Pass --attestation-key (the project's attestation key) or "

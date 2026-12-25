@@ -75,7 +75,7 @@ Exit codes, the same online and offline:
 |---|---|
 | `0` | Every record verified, and on a signed pack the signature too. An unsigned pack reaches `0` only with `--allow-unsigned`, and the output still says authenticity is not established. |
 | `1` | Verification failed. The output names the first record that failed and why (hash mismatch, chain break, missing record, unknown record kind, two stored copies of one record that differ), why the signature failed, which chain-head anchor failed and why, which gateway evidence-key check failed (see "Gateway evidence key" below), which witnessed head the pack contradicts (see "Witness files" below), which signed retention policy or retirement receipt failed the policy check (see "Further checks"), or why a restored backup's section fails (see "Local-chain evidence"). |
-| `2` | This verifier cannot evaluate the pack: an unsupported hash version, manifest version, storage layout, evidence class, content claim, signature method or bundle format (use a newer release), an unusable `--trusted-root`, an anchor from a witness with no trust root (pass `--tsa-root`), a pack signed by a per-tenant signer checked without `--certificate-identity`, a pack or export signed by a gateway evidence key checked with neither `--attestation-key` nor `--gateway-key`, a content-stripped pack read with `--bucket` or `--s3-bucket`, made under an earlier set of removed fields, or still carrying a removed field or a caller-set value outside its class, a retention rule or pack source this verifier does not read, a retirement receipt whose signature no key checks, a supplied retention policy whose format, rule or signature format this verifier does not read, a restored backup's section it cannot read, a system package checked without `--attestation-key`, `--retention-policy` without `--retention-policy-key` (or the other way round), or a pack read online from a store other than the one its manifest names. |
+| `2` | This verifier cannot evaluate the pack: an unsupported hash version, manifest version, storage layout, evidence class, content claim, signature method or bundle format (use a newer release), an unusable `--trusted-root`, an anchor from a witness with no trust root (pass `--tsa-root`), a pack signed by a per-tenant signer checked without `--certificate-identity`, a pack or export signed by a gateway evidence key checked with neither `--attestation-key` nor `--gateway-key`, a pack with record signatures no key checked (pass every key the chain was signed with, see "Gateway evidence key"), a content-stripped pack read with `--bucket` or `--s3-bucket`, made under an earlier set of removed fields, or still carrying a removed field or a caller-set value outside its class, a retention rule or pack source this verifier does not read, a retirement receipt whose signature no key checks, a supplied retention policy whose format, rule or signature format this verifier does not read, a restored backup's section it cannot read, a system package checked without `--attestation-key`, `--retention-policy` without `--retention-policy-key` (or the other way round), or a pack read online from a store other than the one its manifest names. |
 | `3` | The records verified, but the pack is unsigned, so nothing shows who produced the manifest. |
 | `4` | Integrity passed, coverage not established. Every record verified, but the pack does not reach a sequence the chain is known to have reached: the pack claims the whole chain up to its head and a verified chain-head anchor, or a chain head the gateway signed, names a later head, the pack stops before the sequence you passed with `--require-through`, or it stops before a head its control plane witnessed (`--witness`). Not a pass, and not a tampering verdict (see "Local-chain evidence" below). |
 | `5` | Uncovered records (AI system packages only). Every record verified and the package is complete as far as the run registry proves it, but some records were sealed after the last anchored root that proves their chain. They are listed and not proven complete (see "AI system packages" below). |
@@ -244,8 +244,22 @@ was pinned by you, not certified. A pack signed by an evidence key and
 checked with neither option exits `2`: nothing in the pack can say whose key
 it is.
 
+A pack that starts after a chain's first record can hold signatures under an
+earlier key that the pack does not announce. The verifier counts them as not
+checked, gives the fingerprint of that key when the chain names it, and exits
+`2`, with or without `--allow-unsigned`. Pass both keys to check them:
+
+```bash
+python3 verify-pack.py --records records --manifest manifest.json \
+  --gateway-key <current key> --gateway-key <earlier key>
+```
+
+A pack with signed records that announces no key at all exits `2` the same way
+until you pass the gateway's key.
+
 What fails (exit `1`): a signature under a key that no attestation covers or
-that is not the key you pinned, a key that took over from another without a
+that is not the key you pinned, a chain whose every signature is under a key it
+says was held back, a key that took over from another without a
 rotation the old key signed or an acknowledged loss, an edited record,
 manifest or signed head, and a signed head that names another hash than the
 pack's record at that sequence. A verified signed head after the last record
@@ -659,6 +673,10 @@ python3 verify-pack.py --manifest system-package/manifest.json \
 The verifier checks every chain pack, then that the package is complete:
 every chain the registry proves for the system's keys is present and walked
 to the head the registry lists, and no chain of another system is counted.
+Where a chain goes on from an earlier one, or records that a route was bound or
+moved or a draft system merged, the verifier checks the statement against the
+chains the package holds and the binding the control plane signed, and says
+when it could not compare a head.
 Records sealed after the last anchored root that proves their chain are
 listed as `UNCOVERED` and the run exits `5`: they verified, but nothing yet
 proves the set complete. A coverage statement the control plane could not
@@ -751,7 +769,8 @@ the same exit-code precedence.
   records sealed before signing started are reported as an unsigned prefix.
   Pass the key the proxy publishes on `/readyz` (`chain_signing_public_key`)
   and the newest signed record must verify under it, so a chain re-signed
-  under another key fails ([SPEC.md](SPEC.md) §11).
+  under another key fails. Signatures no key checked are counted, and the
+  pack exits `2` ([SPEC.md](SPEC.md) §11).
   `fixtures/run-record-sig-cases.py` runs the verifier against chains the
   proxy's own writer sealed: intact, rewritten with the signatures kept, and
   rewritten with them removed.

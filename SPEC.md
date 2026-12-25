@@ -15,7 +15,7 @@ source section (§6.12), the signed retention policy a retirement names
 (§6.13), the export copy a pack can be checked against (§9), the
 customer-conditions verdict (§10), record signatures (§11), the gateway
 evidence key (§12) and evidence format v2 with its chain packs and AI system
-packages (§13), as read by `verify-pack.py` 0.25.0. A chain written before the
+packages (§13), as read by `verify-pack.py` 0.27.0. A chain written before the
 segment rollout is per-record, and its packs carry manifest 1.0 or 1.1.
 
 ## 1. Records
@@ -2202,7 +2202,12 @@ supplied, the receipt must also hold to it:
   under and its heads witnessed under, §6.1; 0.23.0), its
   sequence span meets `first_sequence`..`last_sequence`, and its time span
   meets `oldest_occurred_at`..`newest_occurred_at` (an open hold runs on).
-  Any overlap counts: a held record ends the prefix a gateway retires.
+  Any overlap counts: a held record ends the prefix a gateway retires. A hold
+  that names a whole internal chain (`proxy` or `shadow`, with no sequence
+  span) also reaches the v2 chains a gateway's records go on in (§13.1):
+  `proxy` reaches every `s.` and `r.` chain and `g.proxy`, and `shadow`
+  reaches `g.shadow`. It reaches no collector's chain, and a hold with a
+  sequence span stays on the chain it names (0.27.0).
 
 A break fails the pack: `FAIL retention policy <file>: …` for a copy,
 `FAIL retention policy revision <R>: …` for the revisions against each
@@ -2241,7 +2246,8 @@ checked. 0.19.0 and 0.20.0 do not hold a receipt to its revision's
 `issued_at`; 0.21.0 checks the sealing time and 0.22.0 the run start.
 Before 0.23.0 a hold reached a span only through the receipt's own
 `chain_id`, so a hold naming the chain by the name its prefix gives it did
-not fail the receipt.
+not fail the receipt. Before 0.27.0 a hold on `proxy` or `shadow` did not
+reach a v2 chain.
 
 ## 7. Signed packs (window B)
 
@@ -2590,9 +2596,11 @@ A verifier walks the signatures with the hashes, in sequence order:
 1. Records before the first signed record are the unsigned prefix: sealed
    before signing started, verified by hash only, and reported as such.
 2. A record's signature is checked under the key the latest
-   `chain_signing_started` boundary announced, else under the key the
+   `chain_signing_started` boundary announced, else under the keys the
    reader supplied. A signature that does not verify fails at that record:
    the record was edited and every hash after it recomputed without the key.
+   Rule 5 gives the one exception. In a v2 chain a `chain_opened` is such a
+   boundary, and in a v1 chain a `chain_resumed` is (§13.1).
 3. An unsigned record after a signed one fails: the chain was rewritten and
    its signatures stripped.
 4. When the reader supplies the key (`--gateway-key`, alias
@@ -2600,15 +2608,39 @@ A verifier walks the signatures with the hashes, in sequence order:
    signed record must verify under it. A chain re-signed under another key,
    even one that announces that key with a boundary of its own, fails there.
    Without a supplied key the verdict says the signatures were checked under
-   the key the chain announces.
-5. Signed records with neither a boundary in the pack nor a supplied key are
-   counted as not checked.
+   the key the chain announces. A key the chain says was held back (an
+   `evidence_key_signing_stopped` seal with the reason
+   `pending_acknowledgement`, §12) is set aside when the newest signature is
+   judged, unless the reader supplied it. A chain whose every checked
+   signature is set aside this way holds none of the supplied key's, and
+   fails (0.26.0).
+5. A signature no key can check is counted as not checked, never as a pass
+   (0.26.0):
+   - with no supplied key, every signature before the first boundary in the
+     pack, and every signature after a lost key (§12) that no later boundary
+     follows;
+   - with a supplied key, when the pack does not hold every record from
+     sequence 0, the signatures under no supplied key that come before the
+     first boundary in the pack and before any signature of a supplied key.
+     The record that announced their key can be among the missing ones. When
+     no boundary follows them, they fail.
+
+   The pack is then cannot evaluate (exit 2), whether or not
+   `--allow-unsigned` is given. The verdict states how many signatures were
+   not checked and their sequences, and names the key by its fingerprint when
+   a seal of the chain names it. The reader supplies the missing key with
+   another `--gateway-key`. A pack that holds the chain from sequence 0 has no
+   such exception once a key is supplied: a signature under neither an
+   announced nor a supplied key fails.
 
 The verdict prints one `SIGNATURES` line: `signed=true` when every record is
 signed, `signed=partial` when an unsigned prefix comes first, and
 `signed=false` when no record carries a signature. A pack whose records
 carry no signature still verifies by hash. `record-signatures-v1` in
-`VERIFIER_CAPABILITIES` declares this check.
+`VERIFIER_CAPABILITIES` declares this check. A verifier before 0.26.0 counts
+the signatures of rule 5 and passes the pack when no key is supplied, fails a
+pack that starts before a rotation when only the current key is, and passes a
+chain signed only by a key it says was held back.
 
 The evidence-key seals of §12 change rules 3 and 4: after an
 `evidence_key_signing_stopped` or `evidence_key_lost` seal, unsigned records
@@ -2795,6 +2827,53 @@ v2 chain's cell and sealer must be ones a version-2 attestation in the pack
 names. A chain pack credits none of a key's records below an acknowledged
 loss; a system package credits them through its runs' proofs.
 
+**How a chain starts and goes on** (0.27.0). These `admin_action` records
+state it, each in its `metadata_json`:
+
+- `chain_opened`, which can only be the record at sequence 0 of a v2 chain.
+  It names its own `chain_id` and `registry_key`. It carries `public_key`
+  and `public_key_fingerprint`, the key that signs from there, and is signed
+  by that key; or an `unsigned_reason` (`lost`, `stopped` or `pending`) with
+  neither a key nor a signature. Its `continues` is `null` or a `continue`
+  binding (below), and its `follows` is `null` or the head an earlier run of
+  the gateway left in the same chain: exactly `run_id`, `chain_id`,
+  `head_sequence` and `head_event_hash`. A `chain_opened` at any later
+  sequence fails.
+- `chain_resumed`, in a v1 chain: the gateway returned to v1 from a v2 run.
+  It names that `run_id`, a `reason` (`not_enabled`, `claims_unavailable` or
+  `claims_changed`), `left` (the head it left in an `s.` chain, with the
+  members of `follows`, or `null`) and the key that signs from there, which
+  signs the record.
+- `chain_transition`, in a v2 chain: a route was bound or moved, or a draft
+  AI system was merged into another. It carries a transition `statement`
+  (§13.3) and its `signature`.
+
+A **`continue` binding** lets an `s.{scope}.proxy` chain go on from a v1
+chain. It is a binding envelope (§13.3) of `kind` `continue`, whose statement
+names the organization, `into` (the `run_id` and `chain_id` it opens) and
+`continues` (the head of a v1 chain in the same run, with the members of
+`follows`); both of its sides open to the chain's scope. A chain pack checks
+it under the key it carries (`public_key_jwk`), which must be the key
+`key_id` names. That shows the binding is whole. Whose key it is, an AI system
+package checks (§13.5).
+
+The statement of a `chain_transition` must hold all of these, or the pack
+fails at that record (exit 1):
+
+- its `org_id`, `cell_id`, `sealer_id` and `run_id` are the record's, and its
+  `kind` is `bind`, `move` or `merge`;
+- it names a binding as its authority, and its `transition_id` is the one
+  that binding and its route give (§13.3);
+- it names the record's own chain, in `from` or in `to`. A `move` names one
+  side only; the other is a commitment;
+- the head it leaves in its own chain is the record before it;
+- it is signed by the key in force at that record;
+- in a route's provisional chain (`r.`) it is the `bind` that ends the chain.
+  A record after it fails.
+
+Each one that holds prints `TRANSITION seq=<N>: <kind> <transition_id>, under
+binding <sha256>`, followed by `; it ends the chain` for the last case.
+
 ### 13.2 Manifest 2.0 of kind `chain`
 
 A manifest 2.0 carries `kind`, `"chain"` or `"system"`, and never a
@@ -2831,7 +2910,7 @@ registry/<sealer_id>/<run_id>/proofs/<registry_seq:020d>.json   key proofs
 control-plane/system-manifests/*.json                    signed by the control plane
 control-plane/system-coverage/*.json
 control-plane/bindings/*.json
-transitions/*.json                                       signed by an evidence key
+transitions/*.json                                       optional copies, signed by an evidence key
 evidence-keys/attestations.json                          version-2 attestations
 ```
 
@@ -2874,7 +2953,9 @@ when a route is bound. They are signed by the sealer's evidence key, as a
 signed head is, with `"meilynx.evidence.transition.v1" 0x00` before the
 RFC 8785 bytes; `transition_id` is
 `SHA-256("meilynx.transition.v1" 0x00 || binding sha256 || lp(route_id))`
-and `authority.binding_statement_sha256` names a binding in the package.
+and `authority.binding_statement_sha256` names a binding in the package. The
+chains' own `chain_transition` records carry them (§13.1); a file under
+`transitions/` is an optional copy (0.27.0).
 
 ### 13.4 The run registry
 
@@ -2906,7 +2987,8 @@ A proof names its `key`, `registry_seq`, `vrf_proof` (80 bytes, lowercase
 hex), the `siblings` from the root down and a `terminal`: `leaf` (the key is
 present; `value` is a `meilynx.registry.leaf.v1` object naming the key and
 its `chains`, each with `chain_id`, `head` `{sequence, event_hash}`,
-optional `first_sequence` and `retired_through`), `empty`, or `other` (a
+optional `first_sequence`, `retired_through` and `closed_by`, the transition
+that ended it; and the `transitions` its chains state), `empty`, or `other` (a
 different leaf on the key's path, by `position` and `value_hash`), both
 proving the key absent. Bit `i` of the position, most significant first,
 picks the side at depth `i`. A proof whose deepest sibling is `empty` is
@@ -2936,10 +3018,29 @@ With the attestation key pinned, a system package is complete when:
    cutover, which the verifier prints.
 6. No chain holds records past the head the run's last anchored or final
    root proves.
+7. The chains fit together (0.27.0):
+   - a `continue` binding is signed by the pinned attestation key, and the v1
+     head it names is the record at that sequence of the v1 chain. Records
+     after that head are retirement receipts, or start with a signed
+     `chain_resumed` that returns from this run or from one that follows it;
+   - the head a `chain_opened` follows is where that run's chain ended: only
+     retirement receipts come after it;
+   - each transition has the `kind`, `route_id` and `route_epoch` of its
+     binding, and the chains it names are the ones the binding's openings
+     give;
+   - the head a transition leaves in another chain is that chain's record at
+     that sequence, and a provisional chain holds nothing after it but the
+     record of its own bind and retirement receipts;
+   - at every root rule 4 checks, the `transitions` a key lists and each
+     chain's `closed_by` are the ones its chains' records state up to the
+     listed heads.
+
+   A head in a chain the package does not hold is not compared, and the
+   `CONTINUES`, `FOLLOWS` or `TRANSITION` line says so.
 
 | Finding | Verdict |
 |---|---|
-| A chain pack fails, a statement or proof does not verify, or rules 1 to 5 do not hold | Fail (exit 1) |
+| A chain pack fails, a statement or proof does not verify, or rules 1 to 5 or rule 7 do not hold | Fail (exit 1) |
 | Records past the head a run's final root lists | Fail (exit 1) |
 | No attestation key pinned, or a chain pack or statement cannot be evaluated | Cannot evaluate (exit 2) |
 | A coverage statement with `established: false` | Coverage not established (exit 4) |

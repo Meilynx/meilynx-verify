@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.27.0 (2026-12-25)
+
+- `verify-pack.py` from meilynx-proxy `main` (`46e09574`), byte-identical.
+  It carries the change of 0.26.0, which was not released on its own.
+- **Exit code change: a pack with record signatures no key checked now exits
+  `2`** (SPEC §11, 0.26.0). A script that gates on the exit code will see it.
+  It reaches two kinds of pack that hold signed records:
+  - a pack that does not hold the chain from its first record (the first
+    records were retired, or the pack is a window of the chain), when the
+    signatures at its start are under a key it does not announce and you did
+    not pass;
+  - a pack that never announces the gateway's key, checked with no key.
+
+  The verdict counts those signatures, lists their sequences and, when the
+  chain names the key, gives its fingerprint. `--allow-unsigned` does not
+  accept them. To check them, pass every key the chain was signed with, one
+  flag each: `--gateway-key <current key> --gateway-key <earlier key>`. The
+  gateway publishes its current key on `/readyz` as
+  `chain_signing_public_key`. Before, such a pack passed when no key was
+  given, and failed (exit 1) when only the current key was.
+- **Keys the chain says were held back** (SPEC §11, 0.26.0). A chain whose
+  every signature is under a key the chain itself says was held back fails
+  under a `--gateway-key` that signed none of it (exit 1); before, it passed.
+  A pinned key that replaced an earlier one, was held back and later approved
+  verifies; before, the chain failed as signed under another key.
+- No new record version, manifest version, exit code, capability or flag.
+- **How a v2 chain starts** (SPEC §13.1). The first record of a v2 chain can
+  be a `chain_opened`. It names its own chain and the key that signs from
+  there, or says why no key signs yet. It can continue an earlier (v1) chain
+  under a binding the control plane signed, and it can name the head an
+  earlier run left in the same chain. A `chain_resumed` record in a v1 chain
+  states that the gateway returned to v1. The verifier checks each of them,
+  and fails a second `chain_opened` in one chain.
+- **Runs that follow each other in an AI system package** (SPEC §13.5). The
+  package prints a `CONTINUES` line for a chain that goes on from a v1 chain
+  and a `FOLLOWS` line for one that goes on from an earlier run. When the
+  package holds the earlier chain, the head named must be where that chain
+  ended, or the package fails (exit 1). When it does not, the line says the
+  head was not compared.
+- **Transitions sealed in the chains** (SPEC §13.1, §13.3, §13.5). A
+  `chain_transition` record says that a route was bound or moved, or that a
+  draft AI system was merged into another. The verifier checks its statement,
+  its signature and the head it leaves, and prints a `TRANSITION` line. A
+  route's provisional chain ends at its bind; a record after it fails. In an
+  AI system package, each transition must also match the binding that
+  authorizes it, and the run registry must list the transitions the chains
+  state.
+- **Holds on a whole chain reach the v2 chains that go on from it** (SPEC
+  §6.13). A hold in a signed retention policy that names the chain `proxy` or
+  `shadow` and no sequences also covers a gateway's v2 chains. A receipt that
+  retired records under such a hold fails (exit 1). A hold on sequences stays
+  on the chain it names.
+- `--self-test`: 361 assertions pass, including 38z, 38aa to 38ae, 44v, 47t,
+  49h and 49i.
+- The witness receipt example bumped to 0.27.0.
+
 ## 0.25.0 (2026-12-20)
 
 - `verify-pack.py` from meilynx-proxy `main` (`23bb3169`), byte-identical.
