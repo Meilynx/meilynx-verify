@@ -721,11 +721,13 @@ GATEWAY_RECORD_TYPES = ("connector_state",)
 # `RULE_ID_MAX_LEN`: the upload allowlist's `rule_reference` class
 # (contracts/control-plane-upload-allowlist.v1.json).
 RULE_REFERENCE_LITERALS = (
-    "allow", "mcp_catalog_drift", "mcp_catalog_injection_tier1", "mcp_catalog_injection_tier2",
-    "out_of_membership", "passthrough_p1", "quota_exceeded", "rate_limited", "rbac_deny_by_default",
-    "session_credential_mismatch", "session_not_established", "sse_channel_open", "upstream_circuit_open",
-    "upstream_error", "upstream_http_error", "upstream_malformed_response", "upstream_malformed_tools_list",
-    "upstream_result_too_large", "upstream_unreachable",
+    "allow", "mcp_catalog_drift", "mcp_catalog_injection_tier1", "mcp_catalog_injection_tier2", "out_of_membership",
+    "passthrough_p1", "quota_exceeded", "rate_limited", "rbac_deny_by_default", "session_credential_mismatch",
+    "session_not_established", "sse_channel_open", "upstream_auth_broker_failed", "upstream_auth_no_vault",
+    "upstream_auth_unresolved", "upstream_circuit_open", "upstream_connect_failed", "upstream_error",
+    "upstream_host_not_listed", "upstream_http_error", "upstream_key_not_for_endpoint",
+    "upstream_malformed_response", "upstream_malformed_tools_list", "upstream_result_too_large",
+    "upstream_unreachable",
 )
 RULE_REFERENCE_FAMILIES = (
     "blocked_by_indirect_injection_rule", "blocked_by_mnpi_rule", "blocked_by_phi_rule", "blocked_by_pii_rule",
@@ -14413,11 +14415,15 @@ def required_coverage_status(manifest, require_through):
 # Since 0.29.0 an established coverage statement names whose listing of the
 # bucket it rests on, a gateway's signed report or the control plane's own
 # listing, and the verifier prints it. The reason `report_mismatch` is read.
+# Since 0.30.0 a record may seal why a tool server was not called at all: its
+# host is not in the gateway's configuration file, the key held for it names
+# another endpoint, or no connection or key could be had. A stripped pack keeps
+# those reasons; an earlier version refuses a pack that holds one.
 #
 # --receipt FILE writes what the run concluded as a content-free JSON
 # receipt (`meilynx.verification_receipt.v1`, RFC 8785 bytes).
 
-VERIFIER_VERSION = "0.29.0"
+VERIFIER_VERSION = "0.30.0"
 WITNESS_MANIFEST_FORMAT = "meilynx.witness_manifest.v1"
 WITNESS_MANIFEST_NAME = "witness-manifest.json"
 WITNESS_SIGNATURE_DOMAIN = WITNESS_MANIFEST_FORMAT.encode("ascii") + b"\x00"
@@ -19320,7 +19326,10 @@ def _tsa_certificates(resp):
 # evidence_key_rotated seal whose statement verifies under the previously
 # attested key. `acknowledged_loss`: only from `first_sequences[chain]`; the
 # key's signatures below it are reported as not attested and never counted,
-# and the verifier prints the discontinuity. A key that took over from
+# and the verifier prints the discontinuity. On a v2 chain, whose attestation
+# names no chain: every record, when the chain's chain_opened names that
+# attestation (opened_under_attestation), else none, and the verifier prints
+# the run, the chain and why. A key that took over from
 # another (a rekey, or a boundary for a different key) with no verifying
 # rotation and no acknowledged_loss attestation fails the pack.
 # ---------------------------------------------------------------------------
@@ -19336,6 +19345,8 @@ ATTESTATION_REASONS = ('initial', 'rotation', 're_enrollment', 'acknowledged_los
 EVIDENCE_KEYS_DIR = 'evidence-keys'
 ATTESTATIONS_FILE = 'attestations.json'
 ROTATIONS_FILE = 'rotations.json'
+# What the approvals after a loss cover of each run in the package.
+RUN_COVERAGE_FILE = 'run-coverage.json'
 HEAD_SIGNATURES_DIR = 'head-signatures'
 _HEAD_SIGNATURE_NAME = re.compile(r'\d{20}\.json')
 _ED25519_SPKI_PREFIX = bytes.fromhex('302a300506032b6570032100')
@@ -19502,8 +19513,9 @@ def attestation_v2_parts(statement, key_id):
     already verified under the pinned key `key_id`: (attestation, None) or
     (None, problem). An acknowledged_loss attestation commits to the runs'
     roots (coverage_commitment) instead of naming first sequences; a chain
-    pack credits none of the new key's records below them, and a system
-    package credits them from its runs' coverage proofs."""
+    is credited under it when its chain_opened names the attestation by its
+    `sha256` (opened_under_attestation), and otherwise from one past the head
+    its run's committed root lists (covered_from)."""
     unknown = sorted(set(statement) - set(ATTESTATION_V2_FIELDS))
     if unknown:
         return None, f'{unknown[0]} is not a member of a version-2 attestation'
@@ -19542,7 +19554,7 @@ def attestation_v2_parts(statement, key_id):
             'first_sequences': {}, 'org_id': statement['org_id'], 'project_id': None, 'scope_id': None,
             'cell_id': statement['cell_id'], 'sealer_id': statement['sealer_id'],
             'proxy_id': statement.get('proxy_id') or statement['sealer_id'], 'issued_at': statement['issued_at'],
-            'key_id': key_id}, None
+            'sha256': hashlib.sha256(jcs_dumps(statement).encode('utf-8')).hexdigest(), 'key_id': key_id}, None
 
 
 class EvidenceKeys:
@@ -19558,6 +19570,7 @@ class EvidenceKeys:
         self.attestations = []
         self.table = {}
         self.rotations_file = []
+        self.run_coverage = []
         self.failures = []
         self.present = False
         self.missing = False
@@ -19625,7 +19638,7 @@ def load_evidence_keys(pack_dir, pins, gateway_keys, report=print, keys_dir=None
     keys = EvidenceKeys(pins, gateway_keys)
     base = Path(keys_dir) if keys_dir is not None else Path(pack_dir) / EVIDENCE_KEYS_DIR
     envelopes, rotations = None, []
-    for name in (ATTESTATIONS_FILE, ROTATIONS_FILE):
+    for name in (ATTESTATIONS_FILE, ROTATIONS_FILE, RUN_COVERAGE_FILE):
         path = base / name
         if not path.is_file():
             continue
@@ -19640,8 +19653,10 @@ def load_evidence_keys(pack_dir, pins, gateway_keys, report=print, keys_dir=None
             continue
         if name == ATTESTATIONS_FILE:
             envelopes = doc
-        else:
+        elif name == ROTATIONS_FILE:
             rotations = doc
+        else:
+            keys.run_coverage = doc
     if keys.mode != 'attested':
         if envelopes:
             report(f'EVIDENCE KEYS: {len(envelopes)} attestation(s) in {EVIDENCE_KEYS_DIR}/{ATTESTATIONS_FILE}, not '
@@ -19841,6 +19856,158 @@ def chain_head_parts(doc, name):
     return st, bytes.fromhex(sig), None
 
 
+def opened_under_attestation(opening, signed_by, fingerprint, attestations):
+    """Evidence format v2 C2 and C7: why no record of a v2 chain is credited
+    to a key attested after a loss, or None when every record the key signed in
+    it is. Only the control plane knows an attestation's digest before it
+    issues it, so a chain whose first record names it, signed by the attested
+    key, opened after the approval.
+
+    `opening` is the record at sequence 0 or None, `signed_by` the key its
+    signature verified under, `attestations` every attestation of the package
+    that verified under the pinned key. Any doubt is a reason."""
+    metadata, problem = _admin_metadata(opening, CHAIN_OPENED)
+    if metadata is None:
+        return problem or "this pack does not hold the chain's chain_opened, which would name the key's attestation"
+    if metadata.get('unsigned_reason') is not None:
+        return 'the chain opened while no key could sign'
+    if metadata.get('public_key_fingerprint') != fingerprint or signed_by != fingerprint:
+        return f"the chain opened under another key ({metadata.get('public_key_fingerprint')})"
+    digest = metadata.get(ATTESTATION_SHA256)
+    if digest is None or digest == ATTESTATION_NONE:
+        return 'its chain_opened names no attestation'
+    named = next((a for a in attestations if a['cell_id'] is not None and a['sha256'] == digest), None)
+    if named is None:
+        return f'its chain_opened names attestation {digest[:16]}..., which is not one this pack holds and verified'
+    if named['fingerprint'] != fingerprint:
+        return f'its chain_opened names attestation {digest[:16]}..., which is of another key'
+    claims = opening.get('attribution') if isinstance(opening.get('attribution'), dict) else {}
+    if (named['org_id'], named['cell_id'], named['sealer_id']) != tuple(
+            claims.get(c) for c in ('org_id', 'cell_id', 'sealer_id')):
+        return f'its chain_opened names attestation {digest[:16]}..., which is of another gateway'
+    # The attestation of the newest approval of this key, in either version, or
+    # one issued since. An earlier one was known before that loss.
+    approvals = [a for a in attestations if a['reason'] == 'acknowledged_loss' and a['fingerprint'] == fingerprint]
+    issued = {id(a): _utc_instant(a['issued_at']) for a in [named, *approvals]}
+    if None in issued.values():
+        return 'an attestation of the key does not say when it was issued'
+    newest = max((issued[id(a)] for a in approvals), default=None)
+    if newest is None or issued[id(named)] < newest or (named['reason'] != 'acknowledged_loss'
+                                                       and issued[id(named)] == newest):
+        return (f'its chain_opened names attestation {digest[:16]}..., issued before the approval of the key after its '
+                f'loss')
+    return None
+
+
+def newest_approvals(fingerprint, attestations):
+    """The newest approval after a loss of the key, as every attestation that
+    says so at that instant; none when an approval does not say when. An
+    earlier one was made before a later loss."""
+    approvals = [a for a in attestations if a['reason'] == 'acknowledged_loss' and a['fingerprint'] == fingerprint]
+    issued = [_utc_instant(a['issued_at']) for a in approvals]
+    if None in issued:
+        return []
+    return [a for a, at in zip(approvals, issued) if at == max(issued)]
+
+
+RUN_COVERAGE_FORMAT = 'meilynx.evidence.run_coverage.v1'
+COVERAGE_ENTRY_FIELDS = {'run_id', 'registry_seq', 'root', 'salt'}
+
+
+def coverage_commitment_problem(commitment, proof):
+    """None when `proof` ({index, entry, siblings}) shows that the coverage
+    commitment `commitment` (64 lowercase hex) covers the entry's run at its
+    root; else the problem. A used slot is SHA-256(slot domain || 0x01 ||
+    JCS(entry)), a node SHA-256(node domain || left || right), and the
+    siblings are listed from the root down."""
+    entry = proof.get('entry') if isinstance(proof, dict) else None
+    index = proof.get('index') if isinstance(proof, dict) else None
+    listed = proof.get('siblings') if isinstance(proof, dict) else None
+    siblings = [_hex32(x) for x in listed] if isinstance(listed, list) else []
+    if (not isinstance(entry, dict) or set(entry) != COVERAGE_ENTRY_FIELDS or not isinstance(entry['run_id'], str)
+            or not _is_count(entry['registry_seq']) or _hex32(entry['root']) is None or _hex32(entry['salt']) is None
+            or not _is_count(index) or index >= 2 ** ATTESTATION_COVERAGE_DEPTH
+            or len(siblings) != ATTESTATION_COVERAGE_DEPTH or None in siblings):
+        return 'the coverage proof is not well formed'
+    h = hashlib.sha256(b'meilynx.attestation.coverage.slot.v1\x00\x01' + jcs_dumps(entry).encode('utf-8')).digest()
+    for sibling in reversed(siblings):
+        pair = sibling + h if index & 1 else h + sibling
+        h = hashlib.sha256(b'meilynx.attestation.coverage.node.v1\x00' + pair).digest()
+        index >>= 1
+    return None if h.hex() == commitment else 'the approval does not commit to the root the coverage proof names'
+
+
+def covered_from(documents, approvals, chain_id, run_id, records):
+    """Evidence format v2 C7: the sequence from which a chain that was open
+    when a key was approved after a loss is credited to it, as (sequence,
+    None), or (None, why not).
+
+    The approval commits to the root the run had last reported. What that root
+    lists for the chain is one past where the records are credited: the
+    gateway sealed everything up to there before the approval. `documents` is
+    evidence-keys/run-coverage.json, which nothing signs: each member is
+    checked down from the attestation, and the head has to be a record of this
+    chain. `approvals` are the key's newest. Any doubt is a reason."""
+    if not approvals:
+        return None, 'an approval of the key does not say when it was issued'
+    of_run = [d for d in documents if isinstance(d, dict) and d.get('run_id') == run_id]
+    if not of_run:
+        return None, 'the package holds no proof of what its approval covers of the run'
+    starts, problems = [], []
+    for document in of_run:
+        start, problem = _covered_by(document, approvals, chain_id, run_id, records)
+        (starts if problem is None else problems).append(start if problem is None else problem)
+    return (max(starts), None) if starts else (None, problems[0])
+
+
+def _covered_by(document, approvals, chain_id, run_id, records):
+    """(sequence, None) or (None, problem) for one document of the run."""
+    if document.get('format') != RUN_COVERAGE_FORMAT:
+        return None, f"the proof of what its approval covers is of format {document.get('format')!r}"
+    approval = next((a for a in approvals if a['cell_id'] is not None
+                     and a['sha256'] == document.get('attestation_sha256')), None)
+    if approval is None:
+        return None, 'the proof of what its approval covers names another attestation than its newest approval'
+    proof = document.get('coverage_proof')
+    problem = coverage_commitment_problem(approval['statement']['coverage_commitment']['root'], proof)
+    if problem:
+        return None, problem
+    entry = proof['entry']
+    if entry['run_id'] != run_id:
+        return None, f"the coverage proof is of run {entry['run_id']}"
+    key, vrf_public = v2_registry_key(chain_id), _hex32(document.get('vrf_public_key'))
+    listed = document.get('proofs') if isinstance(document.get('proofs'), list) else []
+    of_key = next((p for p in listed if isinstance(p, dict) and p.get('key') == key), None)
+    if of_key is None or vrf_public is None:
+        return None, f'the package does not prove what the root the approval covers lists for {key}'
+    value, problem = registry_proof_problem(bytes.fromhex(entry['root']), vrf_public, entry['registry_seq'], of_key)
+    if problem:
+        return None, f'the proof of what the root the approval covers lists for {key} is refused: {problem}'
+    chains = value.get('chains') if value is not None and value.get('format') == REGISTRY_LEAF_FORMAT else None
+    named = [c for c in chains if isinstance(c, dict) and c.get('chain_id') == chain_id] \
+        if isinstance(chains, list) else []
+    if len(named) != 1:
+        # Whether the chain opened before or after the approval is not shown:
+        # neither the attestation nor its coverage names the run's VRF key.
+        return None, 'the root the approval covers does not list the chain'
+    head = named[0].get('head')
+    if not (isinstance(head, dict) and _is_count(head.get('sequence')) and _hex32(head.get('event_hash'))):
+        return None, 'the root the approval covers lists no head of the chain'
+    seq = head['sequence']
+    here, after = records.get(seq), records.get(seq + 1)
+    holds = here if isinstance(here, dict) else after if isinstance(after, dict) else None
+    if holds is None:
+        return None, (f'this pack holds neither the record at seq={seq}, the head the root the approval covers lists, '
+                      f'nor the one after it')
+    if holds.get('event_hash' if holds is here else 'previous_hash') != head['event_hash']:
+        return None, f'the head at seq={seq} that the root the approval covers lists is not this chain\'s record'
+    claims = holds.get('attribution') if isinstance(holds.get('attribution'), dict) else {}
+    if (approval['org_id'], approval['cell_id'], approval['sealer_id'], run_id, chain_id) != tuple(
+            claims.get(c) for c in ('org_id', 'cell_id', 'sealer_id', 'run_id', 'chain_id')):
+        return None, 'the approval is of another gateway than the one that sealed the chain'
+    return seq + 1, None
+
+
 def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report=print):
     """The gateway evidence-key verdict over a pack, after the record walk.
     `records` is seq -> record as the walk read it. Prints its lines and
@@ -19918,11 +20085,32 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
                 return b['seq']
         return None
 
+    v2_chain = manifest.get('chain') if manifest.get('hash_version') == 'v2' else None
+    v2_chain = v2_chain if isinstance(v2_chain, dict) else None
+    opening_signed_by = next((fp for seq, _, fp, pending in walk.facts if seq == 0 and not pending), None)
+
+    judged_after_loss = {}
+
+    def after_loss(fingerprint):
+        """What of this pack's v2 chain is credited to a key attested after a
+        loss: (first sequence, None), 0 when the chain opened after the
+        approval, or (None, why nothing is)."""
+        if fingerprint not in judged_after_loss:
+            opened_before = opened_under_attestation(records.get(0), opening_signed_by, fingerprint,
+                                                     keys.attestations)
+            start, problem = (0, None) if opened_before is None else covered_from(
+                keys.run_coverage, newest_approvals(fingerprint, keys.attestations), v2_chain.get('chain_id'),
+                v2_chain.get('run_id'), records)
+            judged_after_loss[fingerprint] = (start, problem and f'{opened_before}, and {problem}')
+        return judged_after_loss[fingerprint]
+
     def credit_start(fingerprint, chain):
         """The first sequence on `chain` from which a signature by the key is
         attested, -1 for the whole pack, None for never."""
         entry = table[fingerprint]
         if entry['ack']:
+            if v2_chain is not None:
+                return after_loss(fingerprint)[0]
             starts = [a['first_sequences'][chain] for a in entry['ack'] if chain in a['first_sequences']]
             return min(starts) if starts else None
         if 'rotation' in entry['reasons']:
@@ -19993,8 +20181,13 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
             failures.append(f'FAIL signatures: {len(unchecked)} record(s) {_seq_range(unchecked)} carry a record_sig '
                             f'no attested key in this pack checks')
         for (fingerprint, chain, start), signed in sorted(below.items(), key=lambda kv: kv[1][0]):
-            where = (f'before seq {start}, the first sequence its acknowledged_loss attestation covers on chain {chain}'
-                     if start is not None else f'on chain {chain}, which its acknowledged_loss attestation does not cover')
+            where = (f"before seq {start} on chain {chain} of run {v2_chain.get('run_id')}, where what its "
+                     f"acknowledged_loss attestation covers begins" if start is not None and v2_chain is not None else
+                     f'before seq {start}, the first sequence its acknowledged_loss attestation covers on chain {chain}'
+                     if start is not None else
+                     f"on chain {chain} of run {v2_chain.get('run_id')}, which its acknowledged_loss attestation does "
+                     f"not cover: {after_loss(fingerprint)[1]}" if v2_chain is not None else
+                     f'on chain {chain}, which its acknowledged_loss attestation does not cover')
             notes.append(f"NOT ATTESTED: {len(signed)} record(s) {_seq_range(signed)} signed by {fingerprint} "
                          f"(key_seq {table[fingerprint]['key_seq']}) {where}; reported, not counted")
 
@@ -20039,6 +20232,17 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
                                  f"(key_seq {old_seq}) lost; replaced by {fingerprint} (key_seq {a['key_seq']}), "
                                  f"acknowledged {a['issued_at'][:10]}")
         for fingerprint in sorted(credited, key=lambda fp: table[fp]['key_seq']):
+            start = after_loss(fingerprint)[0] if v2_chain is not None and table[fingerprint]['ack'] else None
+            if start:
+                discontinuities.append(f"OPEN AT THE APPROVAL: chain {v2_chain.get('chain_id')} of run "
+                                       f"{v2_chain.get('run_id')} is credited to {fingerprint} (key_seq "
+                                       f"{table[fingerprint]['key_seq']}) from seq={start}, one past the head in the "
+                                       f"root its approval after the loss of an earlier key covers")
+            elif start == 0:
+                discontinuities.append(f"OPENED AFTER THE APPROVAL: chain {v2_chain.get('chain_id')} of run "
+                                       f"{v2_chain.get('run_id')} names, in its chain_opened, the attestation of "
+                                       f"{fingerprint} (key_seq {table[fingerprint]['key_seq']}) issued after the "
+                                       f"loss of an earlier key was acknowledged")
             lines.append(keys.describe(fingerprint))
             lines.append(f'  {len(credited[fingerprint])} record signature(s) credited, '
                          f'{_seq_range(credited[fingerprint])}')
@@ -20136,7 +20340,10 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
             start = credit_start(fingerprint, chain)
             if start is None or head_seq < start:
                 notes.append(f'NOT ATTESTED: signed head seq={head_seq} by {fingerprint} is below the first sequence '
-                             f'its attestation covers; reported, not counted')
+                             f'its attestation covers; reported, not counted' if v2_chain is None or start is not None else
+                             f"NOT ATTESTED: signed head seq={head_seq} by {fingerprint} on chain {chain} of run "
+                             f"{v2_chain.get('run_id')}, which its acknowledged_loss attestation does not cover: "
+                             f"{after_loss(fingerprint)[1]}; reported, not counted")
                 continue
         heads_ok.append(head_seq)
     if heads_ok:
@@ -23528,9 +23735,18 @@ def _admin_metadata(event, action):
     return metadata, None
 
 
+# Evidence format v2 C2: the chain_opened member that names the version-2
+# attestation of the key signing it, by the SHA-256 of the statement's RFC 8785
+# bytes, and what it says when there is none. A record sealed before the member
+# existed lacks it.
+ATTESTATION_SHA256 = 'attestation_sha256'
+ATTESTATION_NONE = 'none'
+
+
 def chain_opened_names_problem(event):
     """None when the record is not a chain_opened, or names its own chain and
-    that chain's registry key; else the problem."""
+    that chain's registry key, and an attestation, "none", or nothing; else
+    the problem."""
     metadata, problem = _admin_metadata(event, CHAIN_OPENED)
     if metadata is None:
         return problem
@@ -23539,6 +23755,12 @@ def chain_opened_names_problem(event):
     if (metadata.get('chain_id') != chain_id or v2_chain_id_problem(chain_id) is not None
             or metadata.get('registry_key') != v2_registry_key(chain_id)):
         return 'the chain_opened names another chain'
+    if ATTESTATION_SHA256 in metadata and metadata[ATTESTATION_SHA256] != ATTESTATION_NONE:
+        digest = metadata[ATTESTATION_SHA256]
+        if not (isinstance(digest, str) and _EVENT_HASH_RE.fullmatch(digest)):
+            return 'the chain_opened\'s attestation_sha256 is neither a digest nor "none"'
+        if metadata.get('unsigned_reason') is not None:
+            return 'the chain_opened says nothing signs it, and names an attestation'
     return None
 
 
@@ -25185,8 +25407,8 @@ def evidence_v2_self_test():
           'a project id in an earlier manifest or chain head reads as its scope id, and a 2.0 manifest naming a '
           'project_id is refused')
     check('49g', {'evidence-format-v2', 'system-package-v1'} <= VERIFIER_CAPABILITIES
-          and VERIFIER_VERSION == '0.29.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
-          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.29.0')
+          and VERIFIER_VERSION == '0.30.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
+          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.30.0')
 
     # How the runs of one gateway follow each other (C2, C9). The whole set of
     # accepted and refused shapes is contracts/evidence-v2/run-links.v1.json.

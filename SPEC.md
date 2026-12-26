@@ -15,7 +15,7 @@ source section (§6.12), the signed retention policy a retirement names
 (§6.13), the export copy a pack can be checked against (§9), the
 customer-conditions verdict (§10), record signatures (§11), the gateway
 evidence key (§12) and evidence format v2 with its chain packs and AI system
-packages (§13), as read by `verify-pack.py` 0.29.0. A chain written before the
+packages (§13), as read by `verify-pack.py` 0.30.0. A chain written before the
 segment rollout is per-record, and its packs carry manifest 1.0 or 1.1.
 
 ## 1. Records
@@ -1563,6 +1563,13 @@ field's closed class; `null` and the empty string always pass:
 | `mcp_event.reason` | a rule reference: one of `RULE_REFERENCE_LITERALS`, or `<family>:<rule id>` with a family from `RULE_REFERENCE_FAMILIES` (both in `verify-pack.py`) and a rule id of 1 to 256 of `[A-Za-z0-9_.-]` starting with neither `.` nor `-` |
 | `compliance_record.external_type` | a gateway record type: `connector_state` |
 
+0.30.0 added six rule references, for a call the gateway refused before it
+reached the tool server: `upstream_auth_broker_failed`,
+`upstream_auth_no_vault`, `upstream_auth_unresolved`,
+`upstream_connect_failed`, `upstream_host_not_listed` and
+`upstream_key_not_for_endpoint`. An earlier verifier reads a stripped pack
+that holds one as cannot evaluate (exit 2).
+
 A record holding a value outside its class ships as a stub with the reason
 `sealed_caller_text`.
 
@@ -2702,7 +2709,8 @@ new key after a loss). A key is credited from its
 `chain_signing_started` boundary, after a rotation the previous key signed,
 or, after an acknowledged loss, only from the sequence the attestation
 names; the verdict then prints `KEY DISCONTINUITY at seq N` with the lost
-and the new key. A key that took over from another with neither fails.
+and the new key. In a v2 chain it is credited from the point §13.1 gives, and
+no such line is printed. A key that took over from another with neither fails.
 Records after a stop or a loss may be unsigned until the next boundary; a
 record signed while its key was held back is reported as not attested and
 never counted. A pack built while the key is lost or held back has an
@@ -2824,8 +2832,58 @@ names no scope or chain: `org_id`, `cell_id`, `environment`, `sealer_kind`,
 (`{"construction": "meilynx.attestation.coverage.v1", "depth": 16, "root":
 <hex>}`) in place of `first_sequences`. It is signed and pinned as in §12. A
 v2 chain's cell and sealer must be ones a version-2 attestation in the pack
-names. A chain pack credits none of a key's records below an acknowledged
-loss; a system package credits them through its runs' proofs.
+names.
+
+**A key approved after a loss** (0.30.0; before, none of its records in a v2
+chain was credited). In a v2 chain, a key attested as `acknowledged_loss` is credited
+only with records the package shows were sealed after the approval:
+
+- **The chain opened after the approval.** The pack holds the chain's
+  `chain_opened`, signed by the key, and its `attestation_sha256` (below)
+  names a version-2 attestation the pack holds and verified. That attestation
+  is of the same key, organization, cell and sealer, and was not issued before
+  the key's newest `acknowledged_loss` attestation (one issued at the same
+  time must be `acknowledged_loss` too). Every record the key signed in the
+  chain is credited, and an `OPENED AFTER THE APPROVAL` line names the chain.
+- **The chain was open at the approval.** A coverage proof (below) shows the
+  head of the chain that the approval covers. Records from one past that head
+  are credited, and an `OPEN AT THE APPROVAL` line gives the sequence.
+
+Every other record the key signed in the chain, and a signed head below the
+first one credited, is reported in a `NOT ATTESTED` line that names the run,
+the chain and the reason. It is not counted, and does not by itself fail the
+pack.
+
+**Coverage proofs** (0.30.0). `evidence-keys/run-coverage.json` is optional
+and nothing signs it: each member is checked down from the attestation. It is
+a JSON array, and anything else fails (exit 1). A member has `format`
+(`meilynx.evidence.run_coverage.v1`), `sealer_id`, `run_id`,
+`attestation_sha256`, `coverage_proof`, `vrf_public_key` (the run's, 64
+lowercase hex characters) and `proofs` (key proofs, §13.4). `coverage_proof`
+is an `index` below 2^16, an `entry` of exactly `run_id`, `registry_seq`,
+`root` and `salt`, and the 16 `siblings` from the root down:
+
+```
+slot = SHA-256("meilynx.attestation.coverage.slot.v1" 0x00 0x01 || JCS(entry))
+node = SHA-256("meilynx.attestation.coverage.node.v1" 0x00 || left || right)
+```
+
+The least significant bit of `index` picks the side of the slot, and each
+next bit the side one level up. A member shows a head when all of these hold:
+
+- `attestation_sha256` names the key's newest `acknowledged_loss` attestation,
+  and the slot and its siblings give the `root` of that attestation's
+  `coverage_commitment`;
+- the entry is of the chain's run, and the proof of the chain's registry key
+  reaches `entry.root` at `entry.registry_seq`;
+- that proof lists the chain once, with a `head`. The pack holds the record at
+  that sequence with that hash, or the one after it with that hash as its
+  `previous_hash`;
+- the attestation is of the organization, cell and sealer that sealed the
+  chain.
+
+A member that does not hold credits nothing. When several hold, the highest
+head counts.
 
 **How a chain starts and goes on** (0.27.0). These `admin_action` records
 state it, each in its `metadata_json`:
@@ -2834,7 +2892,11 @@ state it, each in its `metadata_json`:
   It names its own `chain_id` and `registry_key`. It carries `public_key`
   and `public_key_fingerprint`, the key that signs from there, and is signed
   by that key; or an `unsigned_reason` (`lost`, `stopped` or `pending`) with
-  neither a key nor a signature. Its `continues` is `null` or a `continue`
+  neither a key nor a signature. It may carry `attestation_sha256` (0.30.0):
+  the SHA-256, as 64 lowercase hex characters, of the RFC 8785 bytes of the
+  statement of that key's version-2 attestation, or `none`. Any other value,
+  or a digest beside an `unsigned_reason`, fails.
+  Its `continues` is `null` or a `continue`
   binding (below), and its `follows` is `null` or the head an earlier run of
   the gateway left in the same chain: exactly `run_id`, `chain_id`,
   `head_sequence` and `head_event_hash`. A `chain_opened` at any later
@@ -2913,6 +2975,7 @@ control-plane/system-coverage/*.json
 control-plane/bindings/*.json
 transitions/*.json                                       optional copies, signed by an evidence key
 evidence-keys/attestations.json                          version-2 attestations
+evidence-keys/run-coverage.json                          optional coverage proofs (§13.1)
 ```
 
 Pass the manifest alone: `verify-pack.py --manifest <package>/manifest.json`,
