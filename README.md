@@ -763,12 +763,12 @@ the same exit-code precedence.
   carries one, the control-plane chain from its genesis, with each receipt's
   anchor checked against it ([SPEC.md](SPEC.md) §4.3, §6.3, §6.4).
 - **Evidence class and content-stripped packs** (no flag). A 1.4 manifest's
-  `evidence_class` is printed on every verdict line; a 1.5 manifest's
-  content-stripped pack is verified from its sealed digests, linked through
-  its hash-only stubs, and refused if a record still carries a removed field
-  or a caller-set value outside its closed class. Such a pack carries no
-  captured content, personal data or free text ([SPEC.md](SPEC.md) §6.5,
-  §6.6).
+  `evidence_class` is printed on every verdict line; a content-stripped pack
+  (manifest 1.5, or 2.0 of a v2 chain) is verified from its sealed digests,
+  linked through its hash-only stubs, and refused if a record still carries a
+  removed field or a caller-set value outside its closed class. Such a pack
+  carries no captured content, personal data or free text ([SPEC.md](SPEC.md)
+  §6.5, §6.6, §13.2).
 - `--ocsf-export PATH`, with `--ocsf-public-key JWK`: check an OCSF export
   of the chain (a `.manifest.json`, a day's `index.json`, or a directory)
   against the pack: each object's digest, each manifest's signature, and
@@ -904,7 +904,8 @@ v1.28 and v2, stored per record or in segment objects, and pack manifests 1.0
 through 1.6 and 2.0 (1.1 adds chain-head anchors, 1.2 the storage layout, 1.3 the
 control-plane chain, 1.4 the evidence class label, 1.5 the content-stripped
 pack with its hash-only stubs, 1.6 the retirements ledger, 2.0 the v2 chain
-pack and the AI system package). It declares the pack features it checks in
+pack, which may be content-stripped, and the AI system package). It declares
+the pack features it checks in
 `VERIFIER_CAPABILITIES`: `chain-anchors-v1`, `segmented-records-v1`,
 `decision-receipts-v1`, `evaluation-trace-v1`, `data-reach-evidence-v1`,
 `control-plane-chain-v1`, `ocsf-export-v1`, `customer-scope-v1`,
@@ -917,7 +918,8 @@ pack and the AI system package). It declares the pack features it checks in
 `provenance-verifications-v1`, `judgment-verdicts-v4`,
 `retention-retirement-v1`, `judgment-verdicts-v5`, `pack-source-v1`,
 `restored-backup-evidence-v1`, `retention-policy-v1`, `evidence-format-v2`,
-`system-package-v1`, `evidence-package-v1` and `evidence-answers-v1`.
+`system-package-v1`, `evidence-package-v1`, `evidence-answers-v1` and
+`content-stripped-v2`.
 A record of an unknown
 version or kind fails verification rather than being skipped; a manifest of
 an unknown version, storage layout, evidence class or content claim is
