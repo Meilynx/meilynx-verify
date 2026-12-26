@@ -120,6 +120,7 @@ A **pack** is what a Meilynx proxy's `integrity-pack` command produces:
 | `manifest.json.sigstore.json` | Present on a signed pack: a Sigstore bundle holding a keyless cosign signature over `manifest.json`, the signing certificate, and the Rekor transparency-log proof |
 | `records/anchors/<seq>.json` and `records/anchors/<seq>.<witness>.tsr` | Present on an anchored chain: the chain-head statement the proxy timestamped, and one RFC 3161 token per witness |
 | `evidence-keys/attestations.json` and `records/head-signatures/<seq>.json` | Present on a pack from a gateway with an evidence key: the control plane's attestations of that key, and the chain heads the gateway signed (see "Gateway evidence key" below) |
+| `evidence-keys/run-coverage.json` | Optional, for a chain of evidence format v2 that was open when the project approved a new key after a loss: proof of how far the chain had got by then ([SPEC.md](SPEC.md) §13.1) |
 | `records/control-plane/<seq>.json` | Present on a pack whose manifest (1.3 and later) carries the control-plane chain: the control plane's own record of the human actions a decision involved, one JSON object per record, verified from its genesis and checked against each decision receipt in the pack that cites one of its records ([SPEC.md](SPEC.md) §6.3) |
 
 Records are exported alongside the manifest with
@@ -272,7 +273,9 @@ that point are unsigned. The verifier accepts them by hash only and says so;
 a pack built in that state exits `3`, or `0` with `--allow-unsigned`. A key that replaced a
 lost one after the project acknowledged the loss is credited from the
 sequence the acknowledgement names, and the verdict prints a
-`KEY DISCONTINUITY` line.
+`KEY DISCONTINUITY` line. In a chain of evidence format v2, it is credited
+with the records the pack shows were sealed after that approval. The rest are
+listed as `NOT ATTESTED` and not counted ([SPEC.md](SPEC.md) §13.1).
 
 A signature shows which gateway key signed the records, heads and manifest.
 It does not show who held the key, or that no record is missing: whoever

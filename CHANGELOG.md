@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.30.0 (2026-12-25)
+
+- `verify-pack.py` from meilynx-proxy `main` (`f3fd2080`), byte-identical.
+- **Who this reaches.** Two kinds of pack: a content-stripped pack that holds
+  one of the six reasons below, and a chain of evidence format v2 signed by a
+  key the project approved after the loss of an earlier one. Any other pack
+  gives the same verdict as under 0.29.0, unless it holds one of the malformed
+  inputs below.
+- **A stripped pack can now say why a tool server was not called** (SPEC
+  §6.6). A gateway can refuse a call before it reaches the tool server, and
+  seals the reason in `mcp_event.reason`. Six reasons are new:
+  `upstream_auth_broker_failed`, `upstream_auth_no_vault`,
+  `upstream_auth_unresolved`, `upstream_connect_failed`,
+  `upstream_host_not_listed` and `upstream_key_not_for_endpoint`.
+  Before, a stripped pack that held one could not be evaluated (exit 2), and
+  a `CANNOT EVALUATE seq=<N>` line named the record. The same record in a
+  pack that is not stripped verified before and still does.
+- **Records signed after a lost key was replaced are now credited in a v2
+  chain** (SPEC §13.1). Before, none of them was credited to the new key, and
+  `NOT ATTESTED` lines listed them. That was so in an AI system package too,
+  where SPEC §13.1 said otherwise. There are two cases:
+  - the chain opened after the approval. Its first record names the key's
+    attestation in a new member, `attestation_sha256`, and every record the
+    key signed in the chain counts. An `OPENED AFTER THE APPROVAL` line says
+    so;
+  - the chain was already open at the approval. A new optional file,
+    `evidence-keys/run-coverage.json`, proves how far the chain had got.
+    Records after that point count, and earlier ones stay `NOT ATTESTED`. An
+    `OPEN AT THE APPROVAL` line gives the first sequence that counts.
+
+  A proof that is missing, changed or about another run or gateway credits
+  nothing. It does not fail the pack.
+- **Which records are credited does not change the exit code.** Malformed
+  inputs that 0.29.0 did not read now fail (exit 1): an `attestation_sha256`
+  that is neither a digest nor `none`, or that names an attestation in a chain
+  that opened unsigned, and a `run-coverage.json` that is not a JSON array.
+- **`NOT ATTESTED` lines about a v2 chain changed.** They now name the run
+  and the reason. A script that matches the old text will not find it.
+- No new record version, manifest version, exit code, capability or flag.
+- `--self-test`: 361 assertions pass, the same set as in 0.29.0.
+- The witness receipt example bumped to 0.30.0.
+
 ## 0.29.0 (2026-12-25)
 
 - `verify-pack.py` from meilynx-proxy `main` (`ca53dd99`), byte-identical.
