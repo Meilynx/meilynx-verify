@@ -14,8 +14,9 @@ pack signature, the local-chain and restored-backup evidence classes
 source section (§6.12), the signed retention policy a retirement names
 (§6.13), the export copy a pack can be checked against (§9), the
 customer-conditions verdict (§10), record signatures (§11), the gateway
-evidence key (§12) and evidence format v2 with its chain packs and AI system
-packages (§13), as read by `verify-pack.py` 0.30.0. A chain written before the
+evidence key (§12), evidence format v2 with its chain packs and AI system
+packages (§13) and monthly evidence packages (§14), as read by
+`verify-pack.py` 0.31.0. A chain written before the
 segment rollout is per-record, and its packs carry manifest 1.0 or 1.1.
 
 ## 1. Records
@@ -2398,9 +2399,11 @@ since; the chain hashes attest the records.
   shortfall is not an integrity failure. The verifier reports it only when it
   has evidence of it: a pack that claims the whole chain up to its head and a
   verified anchor of a later head, or a pack that stops before the sequence a
-  reader required (§6.7, exit 4). A local-chain pack (§6.5) comes from a
-  store its operator can rewrite, so its records before the first anchor can
-  have been rewritten without any check failing.
+  reader required (§6.7, exit 4). In a v2 chain the gateway also numbers its
+  answers, and seals a marker for each one it could not record (§13.7). A
+  local-chain pack (§6.5) comes from a store its operator can rewrite, so its
+  records before the first anchor can have been rewritten without any check
+  failing.
 - **Unhashed fields.** For LLM records before v1.10, `messages`,
   `response_text`, `findings`, `raw_request`, `raw_response` and routing
   metadata are stored in the record but not in the preimage. From v1.10 the
@@ -2685,6 +2688,9 @@ attestation key and an ECDSA P-256 `signature` over SHA-256 of the
 statement's RFC 8785 bytes. `reason` is `initial`, `rotation`,
 `re_enrollment` or `acknowledged_loss`; an `acknowledged_loss` attestation
 names the first sequence of each chain it covers in `first_sequences`.
+`acknowledged_loss` means a new key that the old key signed no rotation to and
+that the organization approved. It does not say that the old key was lost: a
+gateway that was replaced gets the same reason.
 
 **Pinning.** A reader pins one of two keys out of band:
 
@@ -2708,8 +2714,12 @@ waits for the project's approval) and `evidence_key_rekeyed` (signed by the
 new key after a loss). A key is credited from its
 `chain_signing_started` boundary, after a rotation the previous key signed,
 or, after an acknowledged loss, only from the sequence the attestation
-names; the verdict then prints `KEY DISCONTINUITY at seq N` with the lost
-and the new key. In a v2 chain it is credited from the point §13.1 gives, and
+names; the verdict then prints `KEY DISCONTINUITY at seq N` with the old
+and the new key. The line says the old key was lost only when the chain sealed
+that: an `evidence_key_rekeyed` that names both keys, or an `evidence_key_lost`
+after which the old key signed nothing in that chain. Otherwise it says that
+the key was replaced or lost and that the records do not show which (0.31.0;
+before, it always said lost). In a v2 chain it is credited from the point §13.1 gives, and
 no such line is printed. A key that took over from another with neither fails.
 Records after a stop or a loss may be unsigned until the next boundary; a
 record signed while its key was held back is reported as not attested and
@@ -2757,6 +2767,7 @@ names the inner version, and `attribution` holds the claims below.
 | `scope_id`, `ai_system_id` | optional | The AI system and its scope |
 | `route_id`, `route_epoch` | optional | A route not bound to an AI system yet, and its epoch |
 | `connection_id` | optional | The connection a collector read |
+| `answer_seq`, `answer_open_from`, `answer_taken_to` | on the record of a numbered answer | The answer's number and the state of the account (0.31.0, §13.7) |
 
 Each state requires and forbids claims:
 
@@ -2801,7 +2812,11 @@ event_hash = SHA-256("meilynx.audit.record.v2" 0x00
                      || lp(sealer_kind) || lp(sealer_id) || lp(environment)
                      || lp(attribution_state)
                      || opt(scope_id) || opt(ai_system_id) || opt(route_id)
-                     || opt(route_epoch) || opt(connection_id))
+                     || opt(route_epoch) || opt(connection_id)
+                     || answer)
+
+answer = nothing at all when the record carries no answer number, else
+         0x01 || lp(answer_seq) || lp(answer_open_from) || lp(answer_taken_to)
 
 genesis_v2 = SHA-256("meilynx-genesis-v2" 0x00 || lp(run_id) || lp(chain_id))
 ```
@@ -2834,9 +2849,10 @@ names no scope or chain: `org_id`, `cell_id`, `environment`, `sealer_kind`,
 v2 chain's cell and sealer must be ones a version-2 attestation in the pack
 names.
 
-**A key approved after a loss** (0.30.0; before, none of its records in a v2
-chain was credited). In a v2 chain, a key attested as `acknowledged_loss` is credited
-only with records the package shows were sealed after the approval:
+**A key approved with no rotation from the old one** (0.30.0; before, none of
+its records in a v2 chain was credited). In a v2 chain, a key attested as
+`acknowledged_loss` is credited only with records the package shows were
+sealed after the approval:
 
 - **The chain opened after the approval.** The pack holds the chain's
   `chain_opened`, signed by the key, and its `attestation_sha256` (below)
@@ -3183,3 +3199,142 @@ other trace, so the second case is reported even when the package holds no
 record past that root. It is never a pass. A failure (1), a cannot-evaluate
 (2) or a coverage-not-established (4) outranks it; it outranks unsigned (3),
 and `--allow-unsigned` does not turn it into 0.
+
+### 13.7 Answers with no record
+
+§13.5 shows that no sealed record is missing. The rules here (0.31.0) show
+which answers a gateway gave without sealing a record. `evidence-answers-v1`
+in `VERIFIER_CAPABILITIES` declares them.
+
+A gateway numbers the answers it gives in a chain and run, from 1, before it
+gives each. Only an `s.{scope}.proxy` chain has numbers. The `llm_request`
+record of a numbered answer carries three more claims in its `attribution`,
+all present or all absent, and no other record carries them:
+
+| Claim | Meaning |
+|---|---|
+| `answer_seq` | The answer's number |
+| `answer_open_from` | The lowest number with neither a record nor a marker once this record is sealed |
+| `answer_taken_to` | The highest number given out when this record was sealed |
+
+Each is a decimal string with no leading zero and at most 15 digits.
+`answer_seq` is from 1 to `answer_taken_to`, `answer_open_from` is from 1 to
+one past `answer_taken_to`, and the two are never equal. Anything else is
+refused (exit 1). The claims enter the hash as §13.1 gives. An answer the
+gateway could not number has a record without them, and is counted apart.
+
+**Markers.** An answer whose record could not be sealed is stood for by an
+`admin_action` record of the same chain. Its `metadata_json` has exactly the
+members below, with numbers as JSON integers. Another member, or a reason not
+listed, fails.
+
+| Member | `answers_not_recorded` | `answers_unknown` |
+|---|---|---|
+| `chain_id`, `run_id` | the record's own | the record's own |
+| `first_answer`, `last_answer`, `count` | the numbers it stands for, both ends included, and how many | |
+| `first_unknown`, `next_answer` | | the numbers it settles, from the first to before the second. The range may be empty |
+| `from_utc`, `to_utc` | the interval, UTC to the millisecond | the same |
+| `reason` | `write_timeout`, `write_failed`, `interrupted`, `gateway_stopped`, `unclean_stop` or `withheld` | `accounting_failed`, `accounting_lost`, `unclean_stop` or `data_dir_lock_lost` |
+| `answer_open_from`, `answer_taken_to` | as in a record | as in a record |
+
+`from_utc` is `null` when nothing says when the interval began. `withheld`
+means that no answer was given, because the call could not be recorded. An
+`answers_unknown` marker has no count: the gateway lost its account of the
+interval, and nobody knows how many answers had no record.
+
+**The account.** The verifier reads the chain in order. A number is settled by
+the record that carries it, by an `answers_not_recorded` marker or by an
+`answers_unknown` marker. The chain fails at a record or marker (exit 1) when:
+
+- a number below its `answer_open_from` is not settled;
+- it settles a number that is settled already;
+- the number it names as open is settled;
+- its `answer_open_from` or `answer_taken_to` is lower than an earlier one.
+
+A number whose record the pack does not hold (the pack starts later, or the
+record is retired or a stub) does not fail. It is counted as accounted for in
+records the pack does not hold, never as recorded.
+
+**What is printed.** Each marker prints `MARKER seq=<N>:` with `NOT
+RECORDED`, `UNKNOWN` or `WITHHELD`. The chain then prints one `ANSWERS:` line
+with the answers recorded and not recorded, and the unknown intervals. When
+there are any, it also gives the withheld calls, the numbers still open where
+the chain ends (as in the chain of a gateway that is running), those in
+records the pack does not hold, and the calls that got no number. A chain
+whose records verified passes with markers, and its verdict line ends with
+the answers `NOT RECORDED`, the intervals over which the number is `UNKNOWN`,
+and those still open. In a system package an `ANSWERS <pack>:` line names each
+chain pack that has any, and the package's verdict adds them up. While there
+is an unknown interval, the count of answers not recorded is a lower bound.
+
+The numbers are the gateway's own account, sealed and signed like the rest of
+the chain. They show nothing about a call that never reached the gateway.
+
+## 14. Monthly evidence packages
+
+A monthly evidence package (0.31.0) is a report and its anchors.
+`verify-pack.py --evidence-package FILE` checks one on its own, with no pack.
+`evidence-package-v1` in `VERIFIER_CAPABILITIES` declares the check.
+
+**Layout.** A ZIP archive, or the same tree as a directory:
+
+| Member | Content |
+|---|---|
+| `package-manifest.json` | The manifest below, as RFC 8785 bytes |
+| `report.pdf` | The report |
+| `anchors/<name>.zip` | One anchor file, which is a witness file (§6.9), per self-hosted gateway that has one |
+
+**Manifest** (`meilynx.evidence_package.v1`), with exactly these members:
+
+| Member | Content |
+|---|---|
+| `format` | `meilynx.evidence_package.v1` |
+| `package_id`, `org_id`, `scope_id` | UUIDs: the package, the organization, and the AI system and environment |
+| `environment` | A code, or `null` |
+| `report_type` | A code |
+| `period` | `start` and `end`, with `start` before `end` |
+| `captured_at`, `generated_at` | When the report's data was read, and when the package was built |
+| `revision`, `replaces` | From 1. `replaces` is `null` for revision 1, else the `revision` before this one and its `report_sha256` |
+| `members` | Every other file of the package: `path`, `sha256` and `size` in bytes, sorted by path |
+| `gateways` | Every gateway, sorted by `gateway_id`, each with an `anchor_file` or a `reason` and the other `null` |
+| `disclosure` | Text: what the package shows and does not show |
+| `signature` | `scheme` `meilynx.evidence_package.v1`, `alg` `ES256`, `key_id` and `value` |
+
+A code is 1 to 80 of `[a-z0-9_-]` and starts with a letter or digit. Times are
+UTC to the second. An `anchor_file` has `path`, `sha256`, `generated_at` (the
+anchor file's own) and `chains`: for each chain with a head in the file, its
+name (`chain`), how many `heads`, `first_seq`, `last_seq` and
+`last_received_at`. A `reason` is a code: `managed_gateway`,
+`witness_reporting_held`, `no_witnessed_heads`, `gateway_not_found` or
+`gateway_id_not_supported`. The verifier prints one it does not know as it is.
+
+The signature is ECDSA P-256 with SHA-256 over `"meilynx.evidence_package.v1"
+0x00` followed by the RFC 8785 bytes of the manifest without `signature`.
+`value` is the 64-byte `r || s` in standard base64, and `key_id` is the RFC
+7638 thumbprint of the evidence attestation key (§12). Pin that key with
+`--attestation-key`.
+
+| Finding | Verdict |
+|---|---|
+| The package cannot be opened, has no manifest, holds more than 2,000 files or (an archive) more than 512 MiB, or its manifest names another `format` or has other members than the ones above | Cannot evaluate (exit 2) |
+| No `--attestation-key`, when every other check passes | Cannot evaluate (exit 2) |
+| A manifest that is damaged in the archive, is not in its RFC 8785 form, has no signature, is signed by a key you did not pin, or has a signature that does not verify | Fail (exit 1) |
+| A listed file that is missing or has another size or SHA-256, or a file that is not listed | Fail (exit 1) |
+| An anchor file that is of another gateway, organization or time than the manifest states, covers something else, is unsigned, or has a signature that does not verify | Fail (exit 1) |
+| Everything holds | `PACKAGE OK` (exit 0) |
+
+The verifier reads the manifest's RFC 8785 form, then its `format`, then its
+signature, then its members, and stops at the first of these that fails.
+
+Several `--attestation-key` flags may be given. An anchor file signed by a key
+you did not pin does not fail: its bytes are covered by the package's own
+signature, and the `ANCHOR FILE` line says that its own was not checked. A
+gateway without an anchor file is named in a `NO ANCHOR FILE` line with the
+reason. The check writes no receipt and takes no other option.
+
+The package holds no records. They stay with the organization. A pass shows
+which report and anchor files were put together and that none changed since.
+An anchor file shows the state of a gateway's audit trail at the times stated
+in it, and says nothing about what the report says. To check records against
+an anchor file, take it out of the package and pass it as `--witness` with a
+pack of its gateway (§6.9).

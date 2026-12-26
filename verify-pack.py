@@ -114,6 +114,26 @@ Witness files (SPEC 6.9) and receipts (SPEC 6.10):
             --allow-unsigned --witness anchor-file.zip \\
             --witness-key attestation-key.jwk --receipt receipt.json
 
+Monthly evidence packages (`meilynx.evidence_package.v1`):
+    A report and its anchors: a ZIP archive with report.pdf, one anchor file
+    (a witness file, above) per self-hosted gateway under anchors/, and
+    package-manifest.json, signed with the evidence attestation key.
+    --evidence-package FILE checks the package on its own, with no pack:
+    the manifest's signature, that every file it lists is there and
+    unchanged, that nothing else is, and that each anchor file is of the
+    gateway, organization and coverage the manifest states. A gateway without
+    an anchor file is named with the reason.
+        python verify-pack.py --evidence-package package.zip \\
+            --attestation-key attestation-key.jwk
+    It exits 0 when all of that holds, 1 when something is missing, added or
+    changed, and 2 when the package cannot be evaluated: no --attestation-key
+    was given, or its format is one this verifier does not read. The package
+    holds no records. The records stay with the organization, and an anchor
+    file shows the state of the audit trail at the times stated in it: it says
+    nothing about what the report says. To check records against an anchor
+    file, take it out of the package and pass it as --witness with an
+    Integrity Pack of its gateway.
+
 Content-stripped Exchange pack (manifest 1.5):
     A pack an Evidence Exchange subscriber receives carries no captured
     content, no personal data and no free text (findings, policy
@@ -183,9 +203,11 @@ Gateway evidence key:
     Each attestation must verify under it; each record signature, signed
     head and the manifest signature must then verify under a key it attests
     (SIGNED BY GATEWAY <proxy> (key ..., key_seq n), key attested by the
-    project key you pinned). A key attested after its loss was acknowledged
-    counts only from the first sequence the attestation names, and the
-    verifier prints a KEY DISCONTINUITY line; a key that replaced another
+    project key you pinned). A key attested as acknowledged_loss is a new key
+    with no rotation from the old one, approved by the organization; the
+    reason does not say that the old key was lost. It counts only from the
+    first sequence the attestation names, and the verifier prints a KEY
+    DISCONTINUITY line; a key that replaced another
     with no rotation the old key signed and no such attestation fails.
     After evidence_key_signing_stopped or evidence_key_lost, unsigned records
     are accepted until the next chain_signing_started. A verified signed
@@ -229,6 +251,14 @@ Evidence format v2 (manifest 2.0):
     of v2 in the same walk, and reads a project id in an earlier record as
     its scope id. A manifest 2.0 is of kind `chain` (one chain of one scope,
     checked like any pack) or `system`.
+
+    A gateway numbers the answers it gives in a scope, and the record of an
+    answer carries its number. An answer whose record could not be sealed is
+    covered by a signed marker in the same chain. The verifier checks that
+    every number has one record or one marker, reports each marker, and says
+    on the verdict line how many answers are NOT RECORDED. Over an interval in
+    which the gateway lost count, it says the number is UNKNOWN, never zero. A
+    number with neither a record nor a marker fails.
 
     A system package holds one AI system's evidence for a period: a chain
     pack per scope under scopes/, the run registry's signed roots and key
@@ -371,12 +401,16 @@ Self-test (encoding drift check):
 import argparse
 import base64
 import binascii
+import bisect
 import datetime
 import hashlib
+import io
 import json
 import re
 import struct
 import sys
+import zipfile
+import zlib
 from pathlib import Path
 
 GENESIS_STRING = "meilynx-genesis-v1"
@@ -646,6 +680,12 @@ EVIDENCE_MODE_INDEX_FIELDS = ("sequence", "mode", "source")
 # manifest 2.0 system package checked complete against the run registry's
 # signed roots and the control plane's statements, with uncovered records
 # reported as exit 5.
+# `evidence-package-v1`: a monthly evidence package, a report and its anchors
+# under a signed manifest, checked on its own (--evidence-package).
+# `evidence-answers-v1`: the numbers a v2 scope chain gives its gateway's
+# answers, and the markers that stand for the ones with no record. A number
+# with neither a record nor a marker fails; marked answers are counted as not
+# recorded on every verdict line.
 VERIFIER_CAPABILITIES = frozenset(
     {"chain-anchors-v1", "segmented-records-v1", "decision-receipts-v1", "evaluation-trace-v1",
      "data-reach-evidence-v1", "control-plane-chain-v1", "ocsf-export-v1", "customer-scope-v1",
@@ -655,7 +695,8 @@ VERIFIER_CAPABILITIES = frozenset(
      "judgment-verdicts-v2", "control-probe-runs-v1", "judgment-verdicts-v3", "witness-file-v1",
      "verification-receipt-v1", "context-provenance-v1", "provenance-verifications-v1",
      "judgment-verdicts-v4", "retention-retirement-v1", "judgment-verdicts-v5", "pack-source-v1",
-     "restored-backup-evidence-v1", "retention-policy-v1", "evidence-format-v2", "system-package-v1"}
+     "restored-backup-evidence-v1", "retention-policy-v1", "evidence-format-v2", "system-package-v1",
+     "evidence-package-v1", "evidence-answers-v1"}
 )
 # The stripped profile of a manifest 1.5 Exchange pack. Mirror of
 # `exchange::STRIPPED_FIELDS` / `WITHHELD_FIELDS` / `STUB_FIELDS` /
@@ -5030,10 +5071,12 @@ CONTENT_PRESENCE_TAGGED_VERSIONS = ('v1.12', 'v1.16', 'v1.18', 'v1.19', 'v1.25')
 # version, with previous_hash the previous v2 event_hash. The v2 event_hash is
 #   SHA-256("meilynx.audit.record.v2\0" || lp(inner_schema_version)
 #           || the inner event hash as 64 lowercase hex characters
-#           || lp(each required claim) || opt(each optional claim))
-# in the order of V2_REQUIRED_CLAIMS and V2_OPTIONAL_CLAIMS, where lp is a
-# u32 little-endian byte length then the UTF-8 bytes and opt is 0x00 when the
-# claim is absent, else 0x01 || lp. A v2 chain starts at
+#           || lp(each required claim) || opt(each optional claim)
+#           || (0x01 || lp(each answer claim), on the record of a numbered answer))
+# in the order of V2_REQUIRED_CLAIMS, V2_OPTIONAL_CLAIMS and V2_ANSWER_CLAIMS,
+# where lp is a u32 little-endian byte length then the UTF-8 bytes and opt is
+# 0x00 when the claim is absent, else 0x01 || lp. A record with no answer
+# number adds nothing for it. A v2 chain starts at
 # SHA-256("meilynx-genesis-v2\0" || lp(run_id) || lp(chain_id)). The chain id
 # and the claims must say the same thing, and a v1 chain id (proxy, shadow,
 # coverage, ...) never names a v2 chain, so the id alone says which format a
@@ -5055,6 +5098,8 @@ V2_ATTRIBUTION_STATES = {
 V2_REQUIRED_CLAIMS = ('run_id', 'chain_id', 'org_id', 'cell_id', 'sealer_kind', 'sealer_id', 'environment',
                       'attribution_state')
 V2_OPTIONAL_CLAIMS = ('scope_id', 'ai_system_id', 'route_id', 'route_epoch', 'connection_id')
+# On the record of an answer the gateway numbered, all three; on no other.
+V2_ANSWER_CLAIMS = ('answer_seq', 'answer_open_from', 'answer_taken_to')
 V2_CHAIN_SOURCES = ('proxy', 'shadow')
 V2_CHAIN_ID_MAX_BYTES = 128
 _V2_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
@@ -5174,7 +5219,7 @@ def v2_attribution_problem(a):
     for k in V2_REQUIRED_CLAIMS:
         if not isinstance(a.get(k), str) or a[k] == '':
             return f'missing {k}'
-    unknown = sorted(set(a) - set(V2_REQUIRED_CLAIMS) - set(V2_OPTIONAL_CLAIMS))
+    unknown = sorted(set(a) - set(V2_REQUIRED_CLAIMS) - set(V2_OPTIONAL_CLAIMS) - set(V2_ANSWER_CLAIMS))
     if unknown:
         return f'unknown member {unknown[0]}'
     if a['sealer_kind'] not in V2_SEALER_KINDS:
@@ -5197,7 +5242,7 @@ def v2_attribution_problem(a):
     problem = v2_chain_id_problem(a['chain_id'])
     if problem is not None:
         return f'chain_id {problem}'
-    return _v2_chain_binds_claims(a)
+    return _v2_chain_binds_claims(a) or answer_claims_problem(a)
 
 
 def record_v2_event_hash(inner_schema_version, inner_event_hash, attribution):
@@ -5210,6 +5255,8 @@ def record_v2_event_hash(inner_schema_version, inner_event_hash, attribution):
         out += _lp(attribution[k])
     for k in V2_OPTIONAL_CLAIMS:
         out += _opt(attribution.get(k))
+    if attribution.get('answer_seq') is not None:
+        out += b'\x01' + b''.join(_lp(attribution[k]) for k in V2_ANSWER_CLAIMS)
     return hashlib.sha256(out).hexdigest()
 
 
@@ -5240,6 +5287,227 @@ def record_hash_version(record):
     if isinstance(record.get('attribution'), dict):
         return RECORD_V2_SCHEMA_VERSION
     return record.get('schema_version')
+
+
+# ---------------------------------------------------------------------------
+# The answers of a scope chain (evidence format v2 C11).
+#
+# The gateway numbers the answers of a chain and run from 1, before it serves
+# each. The record of a numbered answer carries V2_ANSWER_CLAIMS: its number,
+# the lowest number neither sealed nor marked once this record is, and the
+# highest number given out. An answer whose record could not be sealed is
+# stood for by an admin action of the same chain, sealed like any record:
+# ANSWERS_NOT_RECORDED for a run of numbers, with their count, the time range
+# and a reason; ANSWERS_UNKNOWN when the gateway lost the account itself, with
+# a time range and no count, because nobody knows one. contracts/evidence-v2/
+# answers.v1.json holds the whole set of accepted and refused shapes.
+# ---------------------------------------------------------------------------
+
+ANSWERS_NOT_RECORDED = 'answers_not_recorded'
+ANSWERS_UNKNOWN = 'answers_unknown'
+GAP_REASONS = ('write_timeout', 'write_failed', 'interrupted', 'gateway_stopped', 'unclean_stop', 'withheld')
+UNKNOWN_REASONS = ('accounting_failed', 'accounting_lost', 'unclean_stop', 'data_dir_lock_lost')
+_MARKER_MEMBERS = ('chain_id', 'run_id', 'reason', 'from_utc', 'to_utc', 'answer_open_from', 'answer_taken_to')
+_GAP_MEMBERS = frozenset(_MARKER_MEMBERS + ('first_answer', 'last_answer', 'count'))
+_UNKNOWN_MEMBERS = frozenset(_MARKER_MEMBERS + ('first_unknown', 'next_answer'))
+_MARKER_TIME_RE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z')
+_ANSWER_RE = re.compile(r'0|[1-9][0-9]{0,14}')
+_ANSWER_MAX = 10 ** 15 - 1
+
+
+def answer_claims_problem(a):
+    """None when the answer claims of an attribution are all absent or number
+    an answer, else why not."""
+    present = [k for k in V2_ANSWER_CLAIMS if a.get(k) is not None]
+    if not present:
+        return None
+    if len(present) != len(V2_ANSWER_CLAIMS):
+        return 'the answer claims are all present or all absent'
+    if not all(isinstance(a[k], str) and _ANSWER_RE.fullmatch(a[k]) for k in V2_ANSWER_CLAIMS):
+        return 'an answer claim is not a decimal number'
+    if not a['chain_id'].startswith('s.'):
+        return 'only a scope chain of a gateway numbers its answers'
+    seq, open_from, taken_to = (int(a[k]) for k in V2_ANSWER_CLAIMS)
+    if not 1 <= seq <= taken_to:
+        return 'answer_seq is not a number that was taken'
+    if not 1 <= open_from <= taken_to + 1:
+        return 'answer_open_from is not between 1 and the number after the last taken'
+    if open_from == seq:
+        return "the record's own number is not open"
+    return None
+
+
+def _is_answer(n, least=1):
+    return isinstance(n, int) and not isinstance(n, bool) and least <= n <= _ANSWER_MAX
+
+
+def answer_marker_problem(action, m, a):
+    """None when `m` is the metadata of the marker `action` in the chain and
+    run the attribution `a` names, else why not."""
+    gap = action == ANSWERS_NOT_RECORDED
+    if not isinstance(m, dict) or set(m) != (_GAP_MEMBERS if gap else _UNKNOWN_MEMBERS):
+        return 'not exactly the members of its marker'
+    if (m['chain_id'], m['run_id']) != (a.get('chain_id'), a.get('run_id')):
+        return 'names another chain or run'
+    if not a['chain_id'].startswith('s.'):
+        return 'only a scope chain of a gateway numbers its answers'
+    if m['reason'] not in (GAP_REASONS if gap else UNKNOWN_REASONS):
+        return 'unknown reason'
+    begin, end = m['from_utc'], m['to_utc']
+    if not (isinstance(end, str) and _MARKER_TIME_RE.fullmatch(end)):
+        return 'to_utc is not a UTC time in milliseconds'
+    if begin is not None and not (isinstance(begin, str) and _MARKER_TIME_RE.fullmatch(begin)):
+        return 'from_utc is not a UTC time in milliseconds'
+    if begin is not None and begin > end:
+        return 'the interval ends before it begins'
+    open_from, taken_to = m['answer_open_from'], m['answer_taken_to']
+    if not _is_answer(taken_to, 0) or not _is_answer(open_from) or open_from > taken_to + 1:
+        return 'answer_open_from is not between 1 and the number after the last taken'
+    if gap:
+        first, last = m['first_answer'], m['last_answer']
+        if not _is_answer(first) or not _is_answer(last) or not first <= last <= taken_to:
+            return 'its answers are not numbers that were taken'
+        if not _is_answer(m['count']) or m['count'] != last - first + 1:
+            return 'count is not the number of answers it stands for'
+        return 'an answer it stands for is not open' if first <= open_from <= last else None
+    first, after = m['first_unknown'], m['next_answer']
+    if not _is_answer(first) or not _is_answer(after) or not first <= after <= taken_to + 1:
+        return 'its numbers are not an interval up to the next one'
+    return 'a number of the interval is not open' if first <= open_from < after else None
+
+
+class AnswerWalk:
+    """What the records of one scope chain, read in order, say about the
+    answers its gateway numbered. Each number up to the highest given out is
+    settled once: by the record that carries it, by a gap marker or by an
+    unknown interval. One below the lowest number said to be open that nothing
+    settles is a break. Numbers settled by a record this evidence does not hold
+    (it starts later, or its records were retired or withheld) are excused,
+    counted in `not_held`, and never read as recorded."""
+
+    def __init__(self, starts_at_zero=True):
+        self.cut = not starts_at_zero
+        self.excused_to, self.open_from, self.taken_to = 0, 1, 0
+        self.ahead = []  # settled numbers at or above open_from: sorted (first, one past the last), none touching
+        self.counts = dict.fromkeys(('recorded', 'unnumbered', 'not_recorded', 'withheld', 'gap_markers',
+                                     'unknown_intervals', 'still_open', 'not_held'), 0)
+
+    def records_missing(self):
+        """The evidence holds none of the records from here to the next."""
+        self.cut = True
+
+    def _settle(self, first, after, open_from, taken_to):
+        if open_from < self.open_from or taken_to < self.taken_to:
+            return 'the answer numbers go back'
+        if self.cut:
+            self.excused_to, self.cut = max(self.excused_to, taken_to), False
+        if first < after:
+            i = bisect.bisect_right(self.ahead, (first, _ANSWER_MAX + 1))
+            if first < self.open_from or i and self.ahead[i - 1][1] > first:
+                return f'answer {first} is accounted for twice'
+            if i < len(self.ahead) and self.ahead[i][0] < after:
+                return f'answer {self.ahead[i][0]} is accounted for twice'
+            if i < len(self.ahead) and self.ahead[i][0] == after:
+                after = self.ahead.pop(i)[1]
+            if i and self.ahead[i - 1][1] == first:
+                i -= 1
+                first = self.ahead.pop(i)[0]
+            self.ahead.insert(i, (first, after))
+        at = self.open_from
+        while at < open_from:
+            if self.ahead and self.ahead[0][0] <= at:
+                _, end = self.ahead.pop(0)
+                if end > open_from:
+                    self.ahead.insert(0, (open_from, end))
+                at = min(end, open_from)
+                continue
+            until = min(self.ahead[0][0], open_from) if self.ahead else open_from
+            excused = max(min(until, self.excused_to + 1), at)
+            self.counts['not_held'] += excused - at
+            if excused < until:
+                return f'answer {excused} has no record and no marker'
+            at = until
+        if self.ahead and self.ahead[0][0] <= open_from:
+            return f'answer {open_from} is accounted for and said to be open'
+        self.open_from, self.taken_to = open_from, taken_to
+        return None
+
+    def answer(self, claims):
+        """The record of a call: its three answer claims, or None."""
+        if claims is None:
+            self.counts['unnumbered'] += 1
+            return None
+        seq, open_from, taken_to = (int(c) for c in claims)
+        problem = self._settle(seq, seq + 1, open_from, taken_to)
+        self.counts['recorded'] += problem is None
+        return problem
+
+    def gap(self, m):
+        problem = self._settle(m['first_answer'], m['last_answer'] + 1, m['answer_open_from'], m['answer_taken_to'])
+        if problem is None:
+            self.counts['gap_markers'] += 1
+            self.counts['withheld' if m['reason'] == 'withheld' else 'not_recorded'] += m['count']
+        return problem
+
+    def unknown(self, m):
+        problem = self._settle(m['first_unknown'], m['next_answer'], m['answer_open_from'], m['answer_taken_to'])
+        self.counts['unknown_intervals'] += problem is None
+        return problem
+
+    def record(self, event):
+        """(line, problem) of the next record of the chain: what a marker says,
+        for the report, and why the record breaks the account of answers."""
+        a = event['attribution']
+        claims = tuple(a[k] for k in V2_ANSWER_CLAIMS) if a.get('answer_seq') is not None else None
+        call = SERDE_EVENT_KIND_TO_WIRE.get(event.get('event_kind')) == EVENT_KIND_LLM_REQUEST
+        if claims is not None and not call:
+            return None, 'only the record of a call carries an answer number'
+        for action, account in ((ANSWERS_NOT_RECORDED, self.gap), (ANSWERS_UNKNOWN, self.unknown)):
+            m, problem = _admin_metadata(event, action)
+            if m is None and problem is None:
+                continue
+            problem = problem or answer_marker_problem(action, m, a) or account(m)
+            if problem:
+                return None, f'the {action} marker: {problem}'
+            return answer_marker_line(action, m), None
+        return None, self.answer(claims) if call else None
+
+    def finish(self):
+        """The counts. `still_open` answers had no record and no marker yet
+        where the evidence ends."""
+        def open_in(lo, after):
+            return max(after - lo, 0) - sum(max(min(e, after) - max(s, lo), 0) for s, e in self.ahead)
+
+        after = self.taken_to + 1
+        excused = open_in(self.open_from + 1, min(after, self.excused_to + 1))
+        return dict(self.counts, still_open=open_in(self.open_from, after) - excused,
+                    not_held=self.counts['not_held'] + excused)
+
+
+def answer_marker_line(action, m):
+    """What a sealed marker says, on one line."""
+    when = f"{m['from_utc'] or 'a time nobody knows'} to {m['to_utc']} ({m['reason']})"
+    if action == ANSWERS_UNKNOWN:
+        return f'UNKNOWN: how many answers have no record is not known from {when}'
+    span = f"answer {m['first_answer']}" if m['count'] == 1 else (f"answers {m['first_answer']} to "
+                                                                 f"{m['last_answer']} ({m['count']})")
+    if m['reason'] == 'withheld':
+        return f'WITHHELD: {span}: no answer was given, because the call could not be recorded, {when}'
+    return f'NOT RECORDED: {span}: given, with no record, {when}'
+
+
+def answers_phrase(counts):
+    """What a verdict line says of answers with no record, '' when the
+    evidence states none. A number is never given for an unknown interval."""
+    parts = []
+    if counts.get('not_recorded'):
+        parts.append(f"{counts['not_recorded']} answer(s) NOT RECORDED, in {counts['gap_markers']} gap marker(s)")
+    if counts.get('unknown_intervals'):
+        parts.append(f"{counts['unknown_intervals']} interval(s) over which how many answers have no record is "
+                     f"UNKNOWN")
+    if counts.get('still_open'):
+        parts.append(f"{counts['still_open']} answer(s) with no record and no marker yet where the chain ends")
+    return '; '.join(parts)
 
 
 # The manifest 2.0 chain object: the claims every record of a v2 chain
@@ -10772,7 +11040,8 @@ class RecordSignatureWalk:
 def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=False, holders=None,
                          receipts_out=None, records_out=None, stripped=frozenset(), cannot_evaluate_out=None,
                          stubs=None, chain_keys=(), signatures_out=None, chain_keys_label=None,
-                         retired_out=None, retention_policies=None, policy_keys=(), reader_keys=None):
+                         retired_out=None, retention_policies=None, policy_keys=(), reader_keys=None,
+                         answers_out=None):
     """Walk each event in the manifest, fetch its record through `fetch(seq)`,
     recompute the hash and check the chain linkage. Source-agnostic: `fetch`
     is the only thing that differs between the GCS and the offline path, so
@@ -10824,7 +11093,12 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
     while that key was in force, and seals exactly what its ledger entry
     restates; otherwise the pack fails, and a receipt whose signature no key
     could check is appended to `cannot_evaluate_out` (exit 2). Any other gap
-    fails. `retired_out`, when given, receives the retired spans' summary."""
+    fails. `retired_out`, when given, receives the retired spans' summary.
+
+    In a v2 scope chain every answer the gateway numbered is accounted for
+    once, by its record or by a marker (AnswerWalk); one with neither fails.
+    Each marker is reported, and `answers_out`, when given, receives the
+    counts, which the caller puts on the verdict."""
     stubs = stubs or {}
     sig_walk = RecordSignatureWalk(chain_keys, chain_keys_label, reader_keys)
     hash_version = manifest.get('hash_version', '')
@@ -10901,6 +11175,10 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
     receipts = {}
     # The bind that closed a route's provisional chain: its last record.
     closed_by = None
+    # The account of answers of a scope chain, and the last record it read. A
+    # record that is missing, withheld or failed is excused, not a second FAIL.
+    answers = AnswerWalk() if v2_chain is not None and v2_chain['chain_id'].startswith('s.') else None
+    answers_through = -1
 
     for entry in sorted(events_in_manifest, key=lambda e: e['sequence']):
         seq = entry['sequence']
@@ -11181,6 +11459,18 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                 elif stated is not None:
                     report(f"TRANSITION seq={seq}: {stated['kind']} {stated['id']}, under binding "
                            f"{stated['authority']}{'; it ends the chain' if stated['closes'] else ''}")
+            # The answer it is the record of, or the ones it marks as having none.
+            if answers is not None:
+                if seq != answers_through + 1:
+                    answers.records_missing()
+                answers_through = seq
+                line, problem = answers.record(event)
+                if problem:
+                    report(f"FAIL seq={seq}: {problem}")
+                    all_passed = False
+                    content_ok = False
+                elif line:
+                    report(f"MARKER seq={seq}: {line}")
         # A manifest 1.2 entry names the object holding its record.
         if references_objects:
             problem = object_reference_problem(entry, holders)
@@ -11230,6 +11520,22 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             next_link = {stored_hash}
             if seq in receipt_records and sig_ok:
                 receipt_records[seq]['ok'] = True
+
+    if answers is not None:
+        counts = answers.finish()
+        if answers_out is not None:
+            answers_out.update(counts)
+        stated = [f"{counts['recorded']} recorded", f"{counts['not_recorded']} not recorded "
+                  f"({counts['gap_markers']} gap marker(s))",
+                  "how many more have no record is NOT KNOWN: "
+                  f"{counts['unknown_intervals']} unknown interval(s)" if counts['unknown_intervals']
+                  else 'no unknown interval']
+        stated += [f'{counts[k]} {what}' for k, what in (
+            ('withheld', 'call(s) given no answer, because they could not be recorded'),
+            ('still_open', 'with no record and no marker yet where the chain ends'),
+            ('not_held', 'accounted for in records this pack does not hold'),
+            ('unnumbered', 'record(s) of calls the gateway gave no number')) if counts[k]]
+        report(f"ANSWERS: {'; '.join(stated)}")
 
     # The signature verdict over the walk.
     sig_problems, sig_lines = sig_walk.finish()
@@ -14419,11 +14725,19 @@ def required_coverage_status(manifest, require_through):
 # host is not in the gateway's configuration file, the key held for it names
 # another endpoint, or no connection or key could be had. A stripped pack keeps
 # those reasons; an earlier version refuses a pack that holds one.
+# Since 0.31.0 a new key that the old one signed no rotation to is no longer
+# called a lost key, unless the chain sealed the loss: the KEY DISCONTINUITY
+# line says the old key was replaced or lost and that the records do not show
+# which. The verdict, the exit code and what is credited are as before.
+# Since 0.31.0 the markers a scope chain holds for answers with no record are
+# read: each is reported and its answers are counted as not recorded, and an
+# answer the gateway numbered with no record and no marker fails. An earlier
+# version refuses a chain whose records carry answer numbers.
 #
 # --receipt FILE writes what the run concluded as a content-free JSON
 # receipt (`meilynx.verification_receipt.v1`, RFC 8785 bytes).
 
-VERIFIER_VERSION = "0.30.0"
+VERIFIER_VERSION = "0.31.0"
 WITNESS_MANIFEST_FORMAT = "meilynx.witness_manifest.v1"
 WITNESS_MANIFEST_NAME = "witness-manifest.json"
 WITNESS_SIGNATURE_DOMAIN = WITNESS_MANIFEST_FORMAT.encode("ascii") + b"\x00"
@@ -14442,16 +14756,17 @@ class WitnessFile:
     """Read access to a witness file: a ZIP archive or the same tree as a
     directory. Members are read by name only; nothing is extracted."""
 
-    def __init__(self, path):
+    def __init__(self, path, raw=None, max_member_bytes=WITNESS_MAX_MEMBER_BYTES):
+        """`raw` is the archive's bytes when it is not a file of its own."""
         self.path = Path(path)
+        self.max_member_bytes = max_member_bytes
         self.zip = None
         self.file_sha256 = None
-        if self.path.is_dir():
-            return
-        raw = self.path.read_bytes()
+        if raw is None:
+            if self.path.is_dir():
+                return
+            raw = self.path.read_bytes()
         self.file_sha256 = hashlib.sha256(raw).hexdigest()
-        import io
-        import zipfile
         try:
             self.zip = zipfile.ZipFile(io.BytesIO(raw))
         except zipfile.BadZipFile as exc:
@@ -14474,8 +14789,8 @@ class WitnessFile:
                 info = self.zip.getinfo(name)
             except KeyError:
                 return None
-            if info.file_size > WITNESS_MAX_MEMBER_BYTES:
-                raise ValueError(f"{name} is larger than {WITNESS_MAX_MEMBER_BYTES} bytes")
+            if info.file_size > self.max_member_bytes:
+                raise ValueError(f"{name} is larger than {self.max_member_bytes} bytes")
             return self.zip.read(info)
         path = self.path / name
         return path.read_bytes() if path.is_file() else None
@@ -14981,6 +15296,306 @@ def verification_receipt(code, manifest, manifest_bytes, records, signature_stat
 
 def write_receipt(path, receipt):
     Path(path).write_bytes(jcs_dumps(receipt).encode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Monthly evidence packages (`meilynx.evidence_package.v1`): a report and its
+# anchors. The archive holds report.pdf, anchors/<name>.zip (one witness file
+# per self-hosted gateway) and package-manifest.json. The manifest lists every
+# other file with its SHA-256 and size, and every gateway with what its anchor
+# file covers or the reason it has none. Its `signature` member is an ES256
+# signature with the evidence attestation key over the format as a domain tag,
+# a zero byte, and the RFC 8785 bytes of the manifest without that member. The
+# manifest is itself stored as RFC 8785 bytes. Readable since 0.31.0.
+
+EVIDENCE_PACKAGE_FORMAT = "meilynx.evidence_package.v1"
+EVIDENCE_PACKAGE_MANIFEST_NAME = "package-manifest.json"
+EVIDENCE_PACKAGE_REPORT_NAME = "report.pdf"
+EVIDENCE_PACKAGE_SIGNATURE_DOMAIN = EVIDENCE_PACKAGE_FORMAT.encode("ascii") + b"\x00"
+EVIDENCE_PACKAGE_MAX_FILES = 2000
+EVIDENCE_PACKAGE_MAX_BYTES = 512 * 1024 * 1024
+_EVIDENCE_PACKAGE_KEYS = {"format", "package_id", "generated_at", "org_id", "scope_id", "environment", "report_type",
+                          "period", "captured_at", "revision", "replaces", "members", "gateways", "disclosure"}
+_EVIDENCE_PACKAGE_ANCHOR_RE = re.compile(r"anchors/[A-Za-z0-9][A-Za-z0-9._-]{0,126}\.zip")
+_EVIDENCE_PACKAGE_CODE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# Why a gateway has no anchor file. A code this list lacks is printed as it is.
+EVIDENCE_PACKAGE_REASONS = {
+    "managed_gateway": "Meilynx hosts this gateway, and an anchor file is made for a self-hosted one",
+    "witness_reporting_held": "this gateway's chain heads are not being recorded by the control plane at present",
+    "no_witnessed_heads": "the control plane holds no chain head of this gateway",
+    "gateway_not_found": "the gateway is no longer registered with the control plane",
+    "gateway_id_not_supported": "the gateway's id cannot be written in an anchor file",
+}
+
+
+def evidence_package_message(manifest):
+    """The bytes a package manifest's signature covers."""
+    body = {k: v for k, v in manifest.items() if k != "signature"}
+    return EVIDENCE_PACKAGE_SIGNATURE_DOMAIN + jcs_dumps(body).encode("utf-8")
+
+
+def load_evidence_package_manifest(raw):
+    """(manifest, None) or (None, what is wrong with its bytes). A repeated
+    member name and bytes that are not the RFC 8785 form are refused, so the
+    file reads the same everywhere and any edit to it is seen."""
+    try:
+        m = json.loads(raw, parse_constant=_cp_reject_constant, object_pairs_hook=_cp_object)
+        if not isinstance(m, dict):
+            return None, "it is not a JSON object"
+        canonical = jcs_dumps(m).encode("utf-8")
+    except (ValueError, TypeError, RecursionError) as exc:
+        return None, str(exc)
+    return (m, None) if canonical == raw else (None, "it is not in its RFC 8785 form")
+
+
+def evidence_package_signature_status(m, pins):
+    """(status, line): `verified`, `not_checked` (no key given) or `failed`.
+    A package is always signed, so one without a signature fails."""
+    sig = m.get("signature")
+    if (not isinstance(sig, dict) or set(sig) != {"scheme", "alg", "key_id", "value"}
+            or sig["scheme"] != EVIDENCE_PACKAGE_FORMAT or sig["alg"] != "ES256"
+            or not isinstance(sig["key_id"], str) or not isinstance(sig["value"], str)):
+        return "failed", ("FAIL package manifest: it carries no signature this format defines, and a package is "
+                          "always signed")
+    if not pins:
+        return "not_checked", (f"NOTICE package manifest: signed by attestation key {sig['key_id']}, not checked: "
+                               f"pass --attestation-key (the attestation key the organization gave you)")
+    pin = next((p for p in pins if p[1] == sig["key_id"]), None)
+    if pin is None:
+        return "failed", (f"FAIL package manifest: signed by attestation key {sig['key_id']!r}, not one you pinned "
+                          f"({', '.join(p[1] for p in pins)})")
+    try:
+        raw = base64.b64decode(sig["value"], validate=True)
+        digest = hashlib.sha256(evidence_package_message(m)).digest()
+    except (binascii.Error, ValueError) as exc:
+        return "failed", f"FAIL package manifest: the signature cannot be read ({exc})"
+    if len(raw) != 64 or not ecdsa_verify(P256, pin[0], digest, int.from_bytes(raw[:32], "big"),
+                                          int.from_bytes(raw[32:], "big")):
+        return "failed", (f"FAIL package manifest: the signature does not verify under the attestation key you pinned "
+                          f"({pin[1]}); the manifest changed after it was signed")
+    return "verified", f"PACKAGE SIGNED: by the attestation key you pinned ({pin[1]})"
+
+
+def check_evidence_package_shape(m):
+    """Raise ValueError unless `m` has the members of meilynx.evidence_package.v1."""
+    if set(m) - {"signature"} != _EVIDENCE_PACKAGE_KEYS:
+        raise ValueError(f"the manifest's members are {sorted(m)}, not those of {EVIDENCE_PACKAGE_FORMAT}")
+
+    def is_count(v, least=0):
+        return isinstance(v, int) and not isinstance(v, bool) and least <= v <= _JSON_SAFE_MAX
+
+    def is_hash(v):
+        return isinstance(v, str) and _SHA256_HEX.fullmatch(v) is not None
+
+    def is_time(v):
+        return isinstance(v, str) and _WITNESS_TIME_RE.fullmatch(v) is not None
+
+    def is_code(v):
+        return isinstance(v, str) and _EVIDENCE_PACKAGE_CODE_RE.fullmatch(v) is not None
+
+    for field in ("package_id", "org_id", "scope_id"):
+        if not isinstance(m[field], str) or not _UUID_RE.fullmatch(m[field]):
+            raise ValueError(field)
+    for field in ("generated_at", "captured_at"):
+        if not is_time(m[field]):
+            raise ValueError(field)
+    if not is_code(m["report_type"]) or not (m["environment"] is None or is_code(m["environment"])):
+        raise ValueError("report_type or environment")
+    if not isinstance(m["disclosure"], str) or not m["disclosure"]:
+        raise ValueError("disclosure")
+    period = m["period"]
+    if (not isinstance(period, dict) or set(period) != {"start", "end"} or not is_time(period["start"])
+            or not is_time(period["end"]) or period["start"] >= period["end"]):
+        raise ValueError("period")
+    replaces = m["replaces"]
+    if not is_count(m["revision"], 1) or (m["revision"] == 1) != (replaces is None):
+        raise ValueError("revision or replaces")
+    if replaces is not None and (not isinstance(replaces, dict) or set(replaces) != {"revision", "report_sha256"}
+                                 or replaces["revision"] != m["revision"] - 1
+                                 or not is_hash(replaces["report_sha256"])):
+        raise ValueError("replaces")
+    if not isinstance(m["members"], list) or not isinstance(m["gateways"], list):
+        raise ValueError("members or gateways")
+    listed = {}
+    for entry in m["members"]:
+        if (not isinstance(entry, dict) or set(entry) != {"path", "sha256", "size"} or not isinstance(entry["path"], str)
+                or not is_hash(entry["sha256"]) or not is_count(entry["size"])):
+            raise ValueError("member entry")
+        if entry["path"] != EVIDENCE_PACKAGE_REPORT_NAME and not _EVIDENCE_PACKAGE_ANCHOR_RE.fullmatch(entry["path"]):
+            raise ValueError(f"member {entry['path']!r}")
+        listed[entry["path"]] = entry
+    if [e["path"] for e in m["members"]] != sorted(listed) or EVIDENCE_PACKAGE_REPORT_NAME not in listed:
+        raise ValueError("members are not sorted by path, one repeats, or the report is not among them")
+    ids, anchors = [], []
+    for gateway in m["gateways"]:
+        if (not isinstance(gateway, dict) or set(gateway) != {"gateway_id", "anchor_file", "reason"}
+                or not isinstance(gateway["gateway_id"], str) or not 0 < len(gateway["gateway_id"]) <= 256):
+            raise ValueError("gateway entry")
+        ids.append(gateway["gateway_id"].encode("utf-8"))
+        anchor = gateway["anchor_file"]
+        if (anchor is None) == (gateway["reason"] is None):
+            raise ValueError("a gateway has either an anchor file or the reason it has none")
+        if anchor is None:
+            if not is_code(gateway["reason"]):
+                raise ValueError("gateway reason")
+            continue
+        if (not isinstance(anchor, dict) or set(anchor) != {"path", "sha256", "generated_at", "chains"}
+                or not isinstance(anchor["path"], str) or not is_time(anchor["generated_at"])
+                or not isinstance(anchor["chains"], list)):
+            raise ValueError("anchor file entry")
+        entry = listed.get(anchor["path"])
+        if entry is None or anchor["path"] == EVIDENCE_PACKAGE_REPORT_NAME or entry["sha256"] != anchor["sha256"]:
+            raise ValueError("an anchor file is not among the members under the same digest")
+        for chain in anchor["chains"]:
+            if (not isinstance(chain, dict)
+                    or set(chain) != {"chain", "heads", "first_seq", "last_seq", "last_received_at"}):
+                raise ValueError("anchor coverage")
+        anchors.append(anchor["path"])
+    if ids != sorted(set(ids)) or len(set(anchors)) != len(anchors):
+        raise ValueError("gateways are not sorted by id, one repeats, or two share an anchor file")
+    if {EVIDENCE_PACKAGE_REPORT_NAME, *anchors} != set(listed):
+        raise ValueError("a member belongs to no gateway")
+
+
+def witness_coverage(witness_manifest):
+    """What a witness file covers, as a package manifest states it: per chain
+    with a head, how many heads, the sequences they span and the last arrival."""
+    return [{"chain": c["chain"], "heads": len(c["heads"]), "first_seq": min(h["seq"] for h in c["heads"]),
+             "last_seq": max(h["seq"] for h in c["heads"]),
+             "last_received_at": max(h["received_at"] for h in c["heads"])}
+            for c in witness_manifest["chains"] if c["heads"]]
+
+
+def _evidence_package_anchor_file(m, gateway, raw, pins):
+    """Check one anchor file of a package. Returns (failure or None, line)."""
+    name, anchor = gateway["gateway_id"], gateway["anchor_file"]
+    try:
+        wf = WitnessFile(anchor["path"], raw)
+        manifest = wf.read(WITNESS_MANIFEST_NAME)
+        if manifest is None:
+            raise ValueError(f"it holds no {WITNESS_MANIFEST_NAME}")
+        w = json.loads(manifest)
+        check_witness_shape(w)
+    except (OSError, ValueError, RuntimeError, NotImplementedError, zlib.error) as exc:
+        return f"FAIL {anchor['path']}: it cannot be read as an anchor file ({exc})", None
+    if w["proxy_id"] != name or w["org_id"] != m["org_id"] or w["generated_at"] != anchor["generated_at"]:
+        return (f"FAIL {anchor['path']}: it is of gateway {w['proxy_id']} of organization {w['org_id']}, built "
+                f"{w['generated_at']}, not what the package manifest states for gateway {name}"), None
+    if witness_coverage(w) != anchor["chains"]:
+        return f"FAIL {anchor['path']}: it does not cover what the package manifest states for gateway {name}", None
+    key = (w.get("signature") or {}).get("key_id")
+    if key is not None and key not in {p[1] for p in pins}:
+        # Its bytes are the ones the package's own signature covers. Only its
+        # own signature is left, and that is said, not passed over.
+        signed = f"its own signature is by key {key}, which you did not pin: not checked"
+    else:
+        status, line = witness_signature_status(w, pins)
+        if status != "verified":
+            return (line if status == "failed" else f"FAIL {anchor['path']}: it is unsigned, in a signed package"), None
+        signed = f"signed by the attestation key you pinned ({key})"
+    heads = sum(c["heads"] for c in anchor["chains"])
+    last = max((c["last_received_at"] for c in anchor["chains"]), default=None)
+    return None, (f"ANCHOR FILE: gateway {name}: {anchor['path']}, {len(anchor['chains'])} chain(s), {heads} chain "
+                  f"head(s)" + (f", the last received {last}" if last else "") + f"; {signed}")
+
+
+def judge_evidence_package(path, pins, report=print):
+    """Check a monthly evidence package on its own. Returns the exit code."""
+    try:
+        package = WitnessFile(path, max_member_bytes=EVIDENCE_PACKAGE_MAX_BYTES)
+        names = package.names()
+        if len(names) > EVIDENCE_PACKAGE_MAX_FILES:
+            raise ValueError(f"it holds {len(names)} files, more than {EVIDENCE_PACKAGE_MAX_FILES}")
+        if package.zip is not None:
+            size = sum(info.file_size for info in package.zip.infolist())
+            if size > EVIDENCE_PACKAGE_MAX_BYTES:
+                raise ValueError(f"its files are {size} bytes, more than {EVIDENCE_PACKAGE_MAX_BYTES}")
+        raw = package.read(EVIDENCE_PACKAGE_MANIFEST_NAME)
+        if raw is None:
+            raise ValueError(f"it holds no {EVIDENCE_PACKAGE_MANIFEST_NAME}")
+    except (OSError, ValueError, RuntimeError, NotImplementedError, zlib.error) as exc:
+        report(f"ERROR: --evidence-package {path}: cannot read the package ({exc})")
+        return EXIT_CANNOT_EVALUATE
+    except zipfile.BadZipFile as exc:
+        report(f"FAIL package manifest: {exc}")
+        return EXIT_FAIL
+    m, problem = load_evidence_package_manifest(raw)
+    if problem:
+        report(f"FAIL package manifest: {problem}; it is not the file that was signed")
+        return EXIT_FAIL
+    if m.get("format") != EVIDENCE_PACKAGE_FORMAT:
+        report(f"ERROR: package format {m.get('format')!r} is not one this verifier reads ({EVIDENCE_PACKAGE_FORMAT}). "
+               f"Re-run with an updated verifier.")
+        return EXIT_CANNOT_EVALUATE
+    status, line = evidence_package_signature_status(m, pins)
+    if status == "failed":
+        report(line)
+        return EXIT_FAIL
+    try:
+        check_evidence_package_shape(m)
+    except (ValueError, KeyError, TypeError) as exc:
+        report(line)
+        report(f"ERROR: the package manifest is not one this verifier reads ({exc}). Re-run with an updated verifier.")
+        return EXIT_CANNOT_EVALUATE
+    if package.file_sha256 is not None:
+        report(f"EVIDENCE PACKAGE: sha256 {package.file_sha256}")
+    report(f"ORGANIZATION {m['org_id']}, AI SYSTEM AND ENVIRONMENT {m['scope_id']}"
+           + (f" ({m['environment']})" if m["environment"] else ""))
+    report(f"REPORT: {m['report_type']}, {m['period']['start']} to {m['period']['end']}, revision {m['revision']}, "
+           f"read at {m['captured_at']}")
+    if m["replaces"] is not None:
+        report(f"REPLACES: revision {m['replaces']['revision']}, report sha256 {m['replaces']['report_sha256']}")
+    report(line)
+
+    failures, bodies = [], {}
+    listed = {e["path"]: e for e in m["members"]}
+    for name in names:
+        if name != EVIDENCE_PACKAGE_MANIFEST_NAME and name not in listed:
+            failures.append(f"FAIL {name}: it is in the package and the manifest does not list it")
+    for name, entry in listed.items():
+        try:
+            body = package.read(name)
+        except (OSError, ValueError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error) as exc:
+            failures.append(f"FAIL {name}: it cannot be read ({exc})")
+            continue
+        if body is None:
+            failures.append(f"FAIL {name}: the manifest lists it and the package does not hold it")
+        elif len(body) != entry["size"] or hashlib.sha256(body).hexdigest() != entry["sha256"]:
+            failures.append(f"FAIL {name}: it is not the file the manifest lists (another SHA-256)")
+        else:
+            bodies[name] = body
+    if EVIDENCE_PACKAGE_REPORT_NAME in bodies:
+        entry = listed[EVIDENCE_PACKAGE_REPORT_NAME]
+        report(f"REPORT FILE: {EVIDENCE_PACKAGE_REPORT_NAME}, {entry['size']} bytes, sha256 {entry['sha256']}")
+    anchored = 0
+    for gateway in m["gateways"]:
+        anchor = gateway["anchor_file"]
+        if anchor is None:
+            reason = gateway["reason"]
+            said = EVIDENCE_PACKAGE_REASONS.get(reason)
+            report(f"NO ANCHOR FILE: gateway {gateway['gateway_id']}: " + (f"{said} ({reason})" if said else reason))
+            continue
+        anchored += 1
+        if anchor["path"] in bodies:
+            failure, detail = _evidence_package_anchor_file(m, gateway, bodies[anchor["path"]], pins)
+            if failure:
+                failures.append(failure)
+            else:
+                report(detail)
+    for failure in failures:
+        report(failure)
+    if failures:
+        report(f"PACKAGE VERIFICATION FAILED: {len(failures)} problem(s)")
+        return EXIT_FAIL
+    if status != "verified":
+        report("PACKAGE NOT EVALUATED: every file matches the manifest, and nothing shows who signed the manifest. "
+               "Pass --attestation-key.")
+        return EXIT_CANNOT_EVALUATE
+    report(f"PACKAGE OK: the report and {anchored} anchor file(s) are the ones that were signed together; none is "
+           f"missing, added or changed. The records stay with the organization. An anchor file shows the state of the "
+           f"audit trail at the times stated in it, and says nothing about what the report says.")
+    return EXIT_OK
 
 
 def evidence_mode_findings(manifest, records):
@@ -19345,7 +19960,7 @@ ATTESTATION_REASONS = ('initial', 'rotation', 're_enrollment', 'acknowledged_los
 EVIDENCE_KEYS_DIR = 'evidence-keys'
 ATTESTATIONS_FILE = 'attestations.json'
 ROTATIONS_FILE = 'rotations.json'
-# What the approvals after a loss cover of each run in the package.
+# What the acknowledged_loss approvals cover of each run in the package.
 RUN_COVERAGE_FILE = 'run-coverage.json'
 HEAD_SIGNATURES_DIR = 'head-signatures'
 _HEAD_SIGNATURE_NAME = re.compile(r'\d{20}\.json')
@@ -19858,7 +20473,7 @@ def chain_head_parts(doc, name):
 
 def opened_under_attestation(opening, signed_by, fingerprint, attestations):
     """Evidence format v2 C2 and C7: why no record of a v2 chain is credited
-    to a key attested after a loss, or None when every record the key signed in
+    to a key attested as acknowledged_loss, or None when every record the key signed in
     it is. Only the control plane knows an attestation's digest before it
     issues it, so a chain whose first record names it, signed by the attested
     key, opened after the approval.
@@ -19886,7 +20501,7 @@ def opened_under_attestation(opening, signed_by, fingerprint, attestations):
             claims.get(c) for c in ('org_id', 'cell_id', 'sealer_id')):
         return f'its chain_opened names attestation {digest[:16]}..., which is of another gateway'
     # The attestation of the newest approval of this key, in either version, or
-    # one issued since. An earlier one was known before that loss.
+    # one issued since. An earlier one was known before that approval.
     approvals = [a for a in attestations if a['reason'] == 'acknowledged_loss' and a['fingerprint'] == fingerprint]
     issued = {id(a): _utc_instant(a['issued_at']) for a in [named, *approvals]}
     if None in issued.values():
@@ -19894,15 +20509,14 @@ def opened_under_attestation(opening, signed_by, fingerprint, attestations):
     newest = max((issued[id(a)] for a in approvals), default=None)
     if newest is None or issued[id(named)] < newest or (named['reason'] != 'acknowledged_loss'
                                                        and issued[id(named)] == newest):
-        return (f'its chain_opened names attestation {digest[:16]}..., issued before the approval of the key after its '
-                f'loss')
+        return f'its chain_opened names attestation {digest[:16]}..., issued before the newest approval of the key'
     return None
 
 
 def newest_approvals(fingerprint, attestations):
-    """The newest approval after a loss of the key, as every attestation that
+    """The newest acknowledged_loss approval of the key, as every attestation that
     says so at that instant; none when an approval does not say when. An
-    earlier one was made before a later loss."""
+    earlier one was made before a later approval."""
     approvals = [a for a in attestations if a['reason'] == 'acknowledged_loss' and a['fingerprint'] == fingerprint]
     issued = [_utc_instant(a['issued_at']) for a in approvals]
     if None in issued:
@@ -19939,7 +20553,7 @@ def coverage_commitment_problem(commitment, proof):
 
 def covered_from(documents, approvals, chain_id, run_id, records):
     """Evidence format v2 C7: the sequence from which a chain that was open
-    when a key was approved after a loss is credited to it, as (sequence,
+    when a key was approved as acknowledged_loss is credited to it, as (sequence,
     None), or (None, why not).
 
     The approval commits to the root the run had last reported. What that root
@@ -20228,21 +20842,32 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
                         continue
                     old = a['supersedes']
                     old_seq = table[old]['key_seq'] if old in table else a['key_seq'] - 1
+                    # Only the chain says the old key was lost: a rekey that
+                    # names it, or an evidence_key_lost after which it never
+                    # signed again. The attestation says no more than that the
+                    # old key signed no rotation to this one.
+                    sealed_loss = (any(r['lost'] == old and r['new'] == fingerprint for r in walk.rekeys)
+                                   or any(lost['expected'] == old and not any(
+                                       b['fingerprint'] == old and b['chain'] == lost['chain'] and b['seq'] > lost['seq']
+                                       for b in walk.boundary_events) for lost in walk.losses))
+                    how, doubt = (('lost; replaced by', '') if sealed_loss else
+                                  ('replaced by', '; the old key signed no rotation to the new one, so it was replaced '
+                                                  'or lost, and the records here do not show which'))
                     discontinuities.append(f"KEY DISCONTINUITY at seq {a['first_sequences'][chain]}: key {old} "
-                                 f"(key_seq {old_seq}) lost; replaced by {fingerprint} (key_seq {a['key_seq']}), "
-                                 f"acknowledged {a['issued_at'][:10]}")
+                                         f"(key_seq {old_seq}) {how} {fingerprint} (key_seq {a['key_seq']}), "
+                                         f"acknowledged {a['issued_at'][:10]}{doubt}")
         for fingerprint in sorted(credited, key=lambda fp: table[fp]['key_seq']):
             start = after_loss(fingerprint)[0] if v2_chain is not None and table[fingerprint]['ack'] else None
             if start:
                 discontinuities.append(f"OPEN AT THE APPROVAL: chain {v2_chain.get('chain_id')} of run "
                                        f"{v2_chain.get('run_id')} is credited to {fingerprint} (key_seq "
                                        f"{table[fingerprint]['key_seq']}) from seq={start}, one past the head in the "
-                                       f"root its approval after the loss of an earlier key covers")
+                                       f"root its approval covers")
             elif start == 0:
                 discontinuities.append(f"OPENED AFTER THE APPROVAL: chain {v2_chain.get('chain_id')} of run "
                                        f"{v2_chain.get('run_id')} names, in its chain_opened, the attestation of "
-                                       f"{fingerprint} (key_seq {table[fingerprint]['key_seq']}) issued after the "
-                                       f"loss of an earlier key was acknowledged")
+                                       f"{fingerprint} (key_seq {table[fingerprint]['key_seq']}) issued when "
+                                       f"the organization approved it as a new key")
             lines.append(keys.describe(fingerprint))
             lines.append(f'  {len(credited[fingerprint])} record signature(s) credited, '
                          f'{_seq_range(credited[fingerprint])}')
@@ -22253,8 +22878,10 @@ def gateway_evidence_key_self_test():
                                          {r['sequence_number']: r for r in fresh}, quiet=True,
                                          evidence_keys=fresh_keys)
         check('38y', code == EXIT_OK and 'FAIL' not in out
-              and f'KEY DISCONTINUITY at seq 7: key {fp(key_a[0])} (key_seq 3) lost; replaced by {fp(key_b[0])} '
-                  f'(key_seq 4)' in out
+              and f'KEY DISCONTINUITY at seq 7: key {fp(key_a[0])} (key_seq 3) replaced by {fp(key_b[0])} '
+                  f'(key_seq 4), acknowledged 2026-11-16; the old key signed no rotation to the new one, so it was '
+                  f'replaced or lost, and the records here do not show which' in out
+              and ' lost; replaced by' not in out
               and f'NOT ATTESTED: 4 record(s) seq=1..4 signed by {fp(key_b[0])} (key_seq 4)' in out
               and 'NOT ATTESTED: signed head seq=3' in out and 'SIGNED HEADS: 1 verified (seq=8)' in out
               and late_code == EXIT_FAIL and 'names key' in late_out and 'as key_seq 1' in late_out
@@ -22271,6 +22898,29 @@ def gateway_evidence_key_self_test():
                      for p in walked.check(r['sequence_number'], r)]
             problems, lines = walked.finish()
             return not (found or problems), '\n'.join(found + problems + lines + [str(walked.unchecked_reason())])
+
+        # 38y2: a chain that sealed the loss, with no rekey, may be read as a
+        # loss; one whose old key was found again and signed after it may not.
+        # Both exit 0 and credit the same records.
+        lost_a = (seal(EVIDENCE_KEY_LOST, {'expected_fingerprint': fp(key_a[0]), 'found': 'missing',
+                                           'found_fingerprint': None}), None)
+        taken_over = {}
+        for name, found_again in (('lost', (None, None)), ('found', (boundary(key_a, 1), key_a))):
+            steps = [(None, None), (boundary(key_a, 1), key_a), (None, key_a), lost_a, found_again,
+                     (boundary(key_b, 2, reason='attested', first_sequences={'proxy': 5}), key_b), (None, key_b)]
+            moved = build(steps)
+            taken_over[name] = cli(pack(moved, manifest_for(moved, key_b, 2), [
+                attest(key_a, 1, 'initial'),
+                attest(key_b, 2, 'acknowledged_loss', supersedes=fp(key_a[0]), first={'proxy': 5})]), *attested)
+        check('38y2', all(code == EXIT_OK and '2 record signature(s) credited, seq=5..6' in out
+                          for code, out in taken_over.values())
+              and '(key_seq 1) lost; replaced by' in taken_over['lost'][1]
+              and 'do not show which' not in taken_over['lost'][1]
+              and '(key_seq 1) replaced by' in taken_over['found'][1]
+              and 'it was replaced or lost, and the records here do not show which' in taken_over['found'][1],
+              'the KEY DISCONTINUITY line calls the old key lost only when the chain sealed its loss and it never '
+              'signed again; the exit code and the credited records do not depend on it',
+              taken_over['lost'][1] + taken_over['found'][1])
 
         # 38z — a chain signed only by a stranger's key that ends by saying
         # that key was held back: no record is signed by the pinned key.
@@ -24005,6 +24655,20 @@ def _pack_record(pack, seq):
     return pack['records'][seq]
 
 
+def _pack_answers(pack):
+    """The counts of a scope chain pack whose own walk passed (AnswerWalk)."""
+    walk, through = AnswerWalk(), -1
+    for seq in pack['seqs']:
+        record = _pack_record(pack, seq)
+        if record is None or not isinstance(record.get('attribution'), dict):
+            continue  # a stub: its own walk read it as one
+        if seq != through + 1:
+            walk.records_missing()
+        through = seq
+        walk.record(record)
+    return walk.finish()
+
+
 def _records_after(pack, seq):
     """The sequences a walked pack holds after `seq` that are not retirement
     receipts: a receipt may follow a chain's head, any other record moves it."""
@@ -25182,6 +25846,16 @@ def verify_system_package(manifest_path, manifest, args, attestation_pins, chain
                                      f"is verified as a chain; completeness starts at cutover")
         if system_keys:
             pkg.notes.append(f"KEYS: the system's registry keys for the period: {', '.join(sorted(system_keys))}")
+    # What the scope chains say of answers with no record: a package that holds
+    # every record its gateways sealed is not one that holds every answer.
+    answers = dict.fromkeys(('not_recorded', 'gap_markers', 'unknown_intervals', 'still_open'), 0)
+    for pack in packs:
+        if pack['passed'] and pack['v2'] and str(pack['chain'].get('chain_id')).startswith('s.'):
+            counts = _pack_answers(pack)
+            answers = {k: n + counts[k] for k, n in answers.items()}
+            if answers_phrase(counts):
+                pkg.notes.append(f"ANSWERS {pack['label']}: {answers_phrase(counts)}")
+    unrecorded = f'; {answers_phrase(answers)}' if answers_phrase(answers) else ''
     for line in pkg.notes + pkg.uncovered + pkg.not_established + pkg.cannot + pkg.failures:
         print(line)
     if pkg.failures:
@@ -25192,17 +25866,17 @@ def verify_system_package(manifest_path, manifest, args, attestation_pins, chain
         return EXIT_CANNOT_EVALUATE
     if pkg.not_established:
         print('COVERAGE NOT ESTABLISHED: every record verified, but completeness is not established for the cells '
-              'and periods above.')
+              f'and periods above{unrecorded}.')
         return EXIT_COVERAGE_NOT_ESTABLISHED
     if pkg.uncovered:
         print(f'UNCOVERED RECORDS: every record verified; the {len(pkg.uncovered)} span(s) above are not proven '
-              f'complete.')
+              f'complete{unrecorded}.')
         return EXIT_UNCOVERED
     if pkg.unsigned and not args.allow_unsigned:
         print('AUTHENTICITY NOT ESTABLISHED: a chain pack carries no signature.')
         return EXIT_UNSIGNED
     print(f'OK: the system package is complete as presented and signed, {lo} to {hi}: {len(packs)} chain pack(s) '
-          f'verified.')
+          f'verified{unrecorded}.')
     return EXIT_OK
 
 
@@ -25217,7 +25891,8 @@ def evidence_v2_self_test():
     id; the capabilities and version advertised; the head a run follows and
     the head a return to v1 left read, and refused when malformed; the
     transition that ends a route's provisional chain read, and refused under
-    another id, in another chain and as a move."""
+    another id, in another chain and as a move; the answers of a chain
+    accounted for once each, by a record or a marker."""
     ok = True
 
     def check(label, passed, what, detail=''):
@@ -25407,8 +26082,8 @@ def evidence_v2_self_test():
           'a project id in an earlier manifest or chain head reads as its scope id, and a 2.0 manifest naming a '
           'project_id is refused')
     check('49g', {'evidence-format-v2', 'system-package-v1'} <= VERIFIER_CAPABILITIES
-          and VERIFIER_VERSION == '0.30.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
-          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.30.0')
+          and VERIFIER_VERSION == '0.31.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
+          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.31.0')
 
     # How the runs of one gateway follow each other (C2, C9). The whole set of
     # accepted and refused shapes is contracts/evidence-v2/run-links.v1.json.
@@ -25472,6 +26147,143 @@ def evidence_v2_self_test():
     check('49i', transitions_hold and transitions_refused,
           'the transition that binds a route closes its provisional chain at the record before it and leaves the '
           'scope\'s chain open; another id, another run, another chain and a move that names both sides are refused')
+
+    # The account of numbered answers (C11). The whole set of records, markers
+    # and walks is contracts/evidence-v2/answers.v1.json.
+    scope = next(v['attribution'] for v in state_vectors if v['attribution']['chain_id'] == chain)
+
+    def call(*claims):
+        return {'event_kind': EVENT_KIND_LLM_REQUEST, 'attribution': {**scope, **dict(zip(V2_ANSWER_CLAIMS, claims))}}
+
+    def marker(action, reason, **span):
+        return dict(sealed(action, {
+            'run_id': scope['run_id'], 'chain_id': scope['chain_id'], 'reason': reason, **span,
+            'from_utc': '2026-12-25T10:00:00.000Z', 'to_utc': '2026-12-25T10:00:07.250Z'}), attribution=scope)
+
+    def account(*events):
+        walk = AnswerWalk()
+        problem = next((p for _, p in map(walk.record, events) if p), None)
+        return problem or walk.finish()
+
+    gap = marker(ANSWERS_NOT_RECORDED, 'write_timeout', first_answer=2, last_answer=3, count=2, answer_open_from=4,
+                 answer_taken_to=4)
+    unknown = marker(ANSWERS_UNKNOWN, 'unclean_stop', first_unknown=5, next_answer=9, answer_open_from=9,
+                     answer_taken_to=8)
+    first, fourth = call('1', '2', '4'), call('4', '5', '4')
+    counted = account(first, gap, fourth, unknown)
+    answers_hold = (isinstance(counted, dict)
+                    and [counted[k] for k in ('recorded', 'not_recorded', 'gap_markers', 'unknown_intervals',
+                                              'still_open')] == [2, 2, 1, 1, 0]
+                    and answers_phrase(counted) == '2 answer(s) NOT RECORDED, in 1 gap marker(s); 1 interval(s) over '
+                                                   'which how many answers have no record is UNKNOWN')
+    answers_refused = (
+        account(first, fourth) == 'answer 2 has no record and no marker'
+        and account(first, first) == 'answer 1 is accounted for twice'
+        and account(first, gap, call('2', '4', '4')) == 'answer 2 is accounted for twice'
+        and isinstance(account(first, marker(ANSWERS_NOT_RECORDED, 'busy', first_answer=2, last_answer=3, count=2,
+                                             answer_open_from=4, answer_taken_to=4)), str))
+    check('49j', answers_hold and answers_refused,
+          'answers with no record are counted from their gap marker, and an unknown interval beside them; a number with '
+          'no record and no marker, one accounted for twice and a reason outside the closed list are refused')
+    return ok
+
+
+def evidence_package_self_test():
+    """Monthly evidence packages: a package built here with a synthetic
+    attestation key verifies (50a); a changed report, a changed and a missing
+    anchor file, a file the manifest does not list, a changed manifest, a
+    removed signature and another key each fail (50b); without a key, and for
+    another format, it cannot be evaluated (50c); the signature is over a
+    domain tag of its own, so no other document's signature stands in for it
+    (50d); and no line it prints says that the anchors prove anything (50e).
+    fixtures/run-evidence-package-cases.py runs the command line over the
+    fixture packages."""
+    import tempfile
+    ok = True
+
+    def check(label, passed, what, detail=''):
+        nonlocal ok
+        if passed:
+            print(f'SELF-TEST assertion {label} PASS: {what}')
+        else:
+            print(f'SELF-TEST assertion {label} FAIL: {what} {detail}', file=sys.stderr)
+            ok = False
+
+    d = 0x5A1F3C7E9B2D4F6A8C0E1B3D5F7A9C2E4B6D8F0A1C3E5B7D9F2A4C6E8B0D1F3A
+    pin = load_attestation_pin(json.dumps(_p256_self_test_jwk(d)))
+    other = load_attestation_pin(json.dumps(_p256_self_test_jwk(d + 1)))
+    org, scope = '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002'
+
+    def sign(message, scheme):
+        return {'alg': 'ES256', 'key_id': pin[1], 'scheme': scheme,
+                'value': base64.b64encode(_p256_self_test_sign(d, message)).decode()}
+
+    def archive(entries):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, 'w') as z:
+            for name in sorted(entries):
+                z.writestr(zipfile.ZipInfo(name), entries[name])
+        return out.getvalue()
+
+    witness = {'chains': [{'chain': 'a', 'heads': [{'basis': 'reported', 'event_hash': 'ab' * 32,
+                                                    'observed_at': '2026-11-24T00:00:00Z',
+                                                    'received_at': '2026-11-24T00:00:01Z', 'seq': 7,
+                                                    'signed_head': None}], 'omitted_earlier_heads': 0}],
+               'contradictions': [], 'disclosure': 'self-test', 'format': WITNESS_MANIFEST_FORMAT,
+               'generated_at': '2026-12-03T00:00:00Z', 'omitted_chains': 0, 'org_id': org, 'project_id': scope,
+               'proxy_id': 'pxy_self_test',
+               'signing': {'key_id': pin[1], 'reason': 'attestation_key', 'state': 'signed'}}
+    witness['signature'] = sign(witness_manifest_message(witness), WITNESS_MANIFEST_FORMAT)
+    anchor = archive({WITNESS_MANIFEST_NAME: jcs_dumps(witness).encode('utf-8')})
+    files = {EVIDENCE_PACKAGE_REPORT_NAME: b'%PDF-1.7 self-test', 'anchors/pxy_self_test.zip': anchor}
+    m = {'captured_at': '2026-12-03T00:00:00Z', 'disclosure': 'self-test', 'environment': 'prod',
+         'format': EVIDENCE_PACKAGE_FORMAT, 'generated_at': '2026-12-03T00:00:00Z',
+         'gateways': [{'anchor_file': None, 'gateway_id': 'pxy_hosted', 'reason': 'managed_gateway'},
+                      {'anchor_file': {'chains': witness_coverage(witness), 'generated_at': '2026-12-03T00:00:00Z',
+                                       'path': 'anchors/pxy_self_test.zip',
+                                       'sha256': hashlib.sha256(anchor).hexdigest()},
+                       'gateway_id': 'pxy_self_test', 'reason': None}],
+         'members': [{'path': n, 'sha256': hashlib.sha256(files[n]).hexdigest(), 'size': len(files[n])}
+                     for n in sorted(files)],
+         'org_id': org, 'package_id': '00000000-0000-4000-8000-000000000003',
+         'period': {'end': '2026-12-01T00:00:00Z', 'start': '2026-11-01T00:00:00Z'}, 'replaces': None,
+         'report_type': 'iso-42001-package', 'revision': 1, 'scope_id': scope}
+    m['signature'] = sign(evidence_package_message(m), EVIDENCE_PACKAGE_FORMAT)
+    printed = []
+
+    def run(manifest=m, pins=(pin,), **changed):
+        entries = dict(files, **{EVIDENCE_PACKAGE_MANIFEST_NAME: jcs_dumps(manifest).encode('utf-8')})
+        for name, body in changed.pop('files', {}).items():
+            entries.pop(name, None)
+            if body is not None:
+                entries[name] = body
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'package.zip'
+            path.write_bytes(archive(entries))
+            return judge_evidence_package(path, list(pins), report=printed.append)
+
+    check('50a', run() == EXIT_OK and any('NO ANCHOR FILE: gateway pxy_hosted' in line for line in printed),
+          'a signed report with its anchors verifies, and the gateway without an anchor file is named with the reason')
+    refused = [run(files={EVIDENCE_PACKAGE_REPORT_NAME: b'%PDF-1.7 self-tesT'}),
+               run(files={'anchors/pxy_self_test.zip': anchor + b'\x00'}),
+               run(files={'anchors/pxy_self_test.zip': None}),
+               run(files={'note.txt': b'added'}),
+               run(dict(m, revision=2, replaces={'report_sha256': 'ab' * 32, 'revision': 1})),
+               run({k: v for k, v in m.items() if k != 'signature'}),
+               run(pins=(other,))]
+    check('50b', refused == [EXIT_FAIL] * 7,
+          'a changed report, a changed or missing anchor file, an added file, a changed manifest, a removed '
+          'signature and another key each fail', refused)
+    check('50c', run(pins=()) == EXIT_CANNOT_EVALUATE
+          and run(dict(m, format='meilynx.evidence_package.v2')) == EXIT_CANNOT_EVALUATE,
+          'without the attestation key, or in a format this verifier does not read, a package cannot be evaluated')
+    foreign = dict(m, signature=sign(WITNESS_SIGNATURE_DOMAIN + evidence_package_message(m)[
+        len(EVIDENCE_PACKAGE_SIGNATURE_DOMAIN):], EVIDENCE_PACKAGE_FORMAT))
+    check('50d', evidence_package_message(m).startswith(b'meilynx.evidence_package.v1\x00{"captured_at":')
+          and run(foreign) == EXIT_FAIL and 'evidence-package-v1' in VERIFIER_CAPABILITIES,
+          'the signature covers a domain tag of its own and the RFC 8785 bytes; one made for another document fails')
+    check('50e', not any(re.search(r'\bpro(?:ve|ves|ven|of)\b', line, re.IGNORECASE) for line in printed),
+          'no line about a package says that its anchors prove the report or the records')
     return ok
 
 
@@ -25496,6 +26308,15 @@ def main():
             'Offline mode: a directory of chain record objects as the bucket stores them '
             '(<seq:020d>.bin and <first:020d>-<last:020d>.seg, in any mix), '
             'or a .jsonl / .json file of records. No network, no Google client library.'
+        ),
+    )
+    source.add_argument(
+        '--evidence-package',
+        metavar='FILE',
+        help=(
+            "Check a monthly evidence package on its own (a ZIP archive, or the same tree as a directory): a report "
+            "and its anchors, under package-manifest.json signed with the attestation key. Needs --attestation-key "
+            "and nothing else; repeat that flag for an anchor file signed under another key."
         ),
     )
     parser.add_argument('--manifest', help='Path to manifest.json')
@@ -25739,7 +26560,20 @@ def main():
         ok = restored_backup_self_test() and ok
         ok = retention_policy_self_test() and ok
         ok = evidence_v2_self_test() and ok
+        ok = evidence_package_self_test() and ok
         sys.exit(0 if ok else 1)
+
+    if args.evidence_package:
+        used = [o for o in vars(args) if getattr(args, o) not in (None, False, [])]
+        if set(used) - {'evidence_package', 'attestation_key'}:
+            parser.error("--evidence-package takes only --attestation-key")
+        if not Path(args.evidence_package).exists():
+            parser.error(f"--evidence-package {args.evidence_package}: no such file or directory")
+        try:
+            pins = [load_attestation_pin(Path(k).read_text(encoding='utf-8')) for k in args.attestation_key]
+        except (OSError, ValueError, KeyError, TypeError, binascii.Error) as exc:
+            parser.error(f"--attestation-key must be a file holding a P-256 attestation key as a JWK ({exc})")
+        sys.exit(judge_evidence_package(args.evidence_package, pins))
 
     if not args.manifest:
         parser.error("--manifest plus one of --bucket / --s3-bucket / --records is required (or use --self-test)")
@@ -25964,6 +26798,7 @@ def main():
     pack_full_records = {}
     control_plane_records = {}
     retired = {}
+    answers = {}
     evidence_status = None
     gateway_verdict = None
     # What no key could check among the record signatures, or None.
@@ -25985,7 +26820,7 @@ def main():
                                       receipts_out=receipts, records_out=pack_full_records,
                                       stripped=stripped, cannot_evaluate_out=stripped_problems,
                                       stubs=manifest_stubs(manifest), chain_keys=evidence_keys.walk_keys(),
-                                      signatures_out=signatures, retired_out=retired,
+                                      signatures_out=signatures, retired_out=retired, answers_out=answers,
                                       retention_policies=retention_policies, policy_keys=policy_keys,
                                       reader_keys=evidence_keys.gateway_keys.values(),
                                       chain_keys_label=('the keys the attestations name'
@@ -26039,6 +26874,10 @@ def main():
         stubbed += (f"; {retired['records']} earlier record(s) retired under {retired['receipts']} sealed "
                     f"retirement(s) under policy revision {', '.join(map(str, retired['revisions']))} "
                     f"(retired, {retired_policy_phrase(retired.get('policy') or {})})")
+    # A chain that marks answers with no record says how many at the end of
+    # every verdict.
+    if chain_status == PASSED and answers_phrase(answers):
+        label = f'{label} {answers_phrase(answers)}.'
     # The gateway evidence-key verdict (attestations, seals, signed heads)
     # combines with the chain's by the same precedence.
     witness_status = witness_outcome.status if witness_outcome is not None else (
