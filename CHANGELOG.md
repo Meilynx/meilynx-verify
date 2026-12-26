@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.31.0 (2026-12-26)
+
+- `verify-pack.py` from meilynx-proxy `main` (`f8948179`), byte-identical.
+- **Who this reaches.** Three groups: a reader of evidence format v2, a reader
+  of a monthly evidence package, and a reader of any pack whose gateway took a
+  new evidence key that the old key signed no rotation to. A pack that 0.30.0
+  could read gets the same exit code. Some lines of the output changed (below).
+- **Answers with no record are now counted in a v2 chain** (SPEC §13.7). A
+  gateway numbers the answers it gives, and each answer's record carries its
+  number. When a record could not be sealed, the gateway seals a marker in the
+  same chain that stands for the answer. The verifier checks that every number
+  up to the lowest one still open has exactly one record or one marker.
+  - A chain with markers passes. A `MARKER` line reports each one, an
+    `ANSWERS` line gives the counts, and the verdict line says how many
+    answers are `NOT RECORDED`. The verdict of an AI system package adds up
+    its chains.
+  - A number with no record and no marker fails (exit 1), and so does one
+    accounted for twice.
+  - When the gateway lost count over an interval, the verdict says the number
+    is `UNKNOWN`. It never gives zero for such an interval.
+
+  Before, a chain with numbered answers failed (exit 1) with `the v2 record's
+  attribution is refused: unknown member`. Use 0.31.0 or later for any pack of
+  evidence format v2.
+- **`--evidence-package FILE` checks a monthly evidence package** (SPEC §14).
+  The package is a report and its anchors: a ZIP archive with `report.pdf`,
+  one anchor file per self-hosted gateway and a signed manifest. The verifier
+  checks the manifest's signature under the attestation key you pass, and that
+  no file is missing, added or changed. The package holds no records.
+- **A replaced evidence key is no longer called lost unless the chain says
+  so** (SPEC §12). The reason `acknowledged_loss` means a new key that the old
+  one signed no rotation to and that the organization approved. A gateway that
+  was only replaced gets it too. The `KEY DISCONTINUITY` line now says the old
+  key was lost only when the chain sealed its loss and the key never signed
+  again. Otherwise it says that the key was replaced or lost and that the
+  records do not show which. The exit code and the credited records are as
+  before.
+- **Lines a script may match on.** Every scope chain of evidence format v2
+  prints an `ANSWERS` line. The `KEY DISCONTINUITY`, `OPENED AFTER THE
+  APPROVAL` and `OPEN AT THE APPROVAL` lines, and one reason in `NOT ATTESTED`
+  lines, have new wording.
+- Two new capabilities, `evidence-answers-v1` and `evidence-package-v1`, and
+  one new flag, `--evidence-package`. No new record version, manifest version
+  or exit code.
+- `--self-test`: 368 assertions pass (361 in 0.30.0).
+- The witness receipt example bumped to 0.31.0.
+
 ## 0.30.0 (2026-12-25)
 
 - `verify-pack.py` from meilynx-proxy `main` (`f3fd2080`), byte-identical.

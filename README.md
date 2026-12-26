@@ -74,8 +74,8 @@ Exit codes, the same online and offline:
 | Code | Meaning |
 |---|---|
 | `0` | Every record verified, and on a signed pack the signature too. An unsigned pack reaches `0` only with `--allow-unsigned`, and the output still says authenticity is not established. |
-| `1` | Verification failed. The output names the first record that failed and why (hash mismatch, chain break, missing record, unknown record kind, two stored copies of one record that differ), why the signature failed, which chain-head anchor failed and why, which gateway evidence-key check failed (see "Gateway evidence key" below), which witnessed head the pack contradicts (see "Witness files" below), which signed retention policy or retirement receipt failed the policy check (see "Further checks"), or why a restored backup's section fails (see "Local-chain evidence"). |
-| `2` | This verifier cannot evaluate the pack: an unsupported hash version, manifest version, storage layout, evidence class, content claim, signature method or bundle format (use a newer release), an unusable `--trusted-root`, an anchor from a witness with no trust root (pass `--tsa-root`), a timestamp token beside a run registry's anchor that has no trust root or cannot be parsed, a pack signed by a per-tenant signer checked without `--certificate-identity`, a pack or export signed by a gateway evidence key checked with neither `--attestation-key` nor `--gateway-key`, a pack with record signatures no key checked (pass every key the chain was signed with, see "Gateway evidence key"), a content-stripped pack read with `--bucket` or `--s3-bucket`, made under an earlier set of removed fields, or still carrying a removed field or a caller-set value outside its class, a retention rule or pack source this verifier does not read, a retirement receipt whose signature no key checks, a supplied retention policy whose format, rule or signature format this verifier does not read, a restored backup's section it cannot read, a system package checked without `--attestation-key`, `--retention-policy` without `--retention-policy-key` (or the other way round), or a pack read online from a store other than the one its manifest names. |
+| `1` | Verification failed. The output names the first record that failed and why (hash mismatch, chain break, missing record, unknown record kind, two stored copies of one record that differ), why the signature failed, which chain-head anchor failed and why, which gateway evidence-key check failed (see "Gateway evidence key" below), which witnessed head the pack contradicts (see "Witness files" below), which signed retention policy or retirement receipt failed the policy check (see "Further checks"), which numbered answer has neither a record nor a marker (see "AI system packages" below), which file of a monthly evidence package is missing, added or changed (see "Monthly evidence packages" below), or why a restored backup's section fails (see "Local-chain evidence"). |
+| `2` | This verifier cannot evaluate the pack: an unsupported hash version, manifest version, storage layout, evidence class, content claim, signature method or bundle format (use a newer release), an unusable `--trusted-root`, an anchor from a witness with no trust root (pass `--tsa-root`), a timestamp token beside a run registry's anchor that has no trust root or cannot be parsed, a pack signed by a per-tenant signer checked without `--certificate-identity`, a pack or export signed by a gateway evidence key checked with neither `--attestation-key` nor `--gateway-key`, a pack with record signatures no key checked (pass every key the chain was signed with, see "Gateway evidence key"), a content-stripped pack read with `--bucket` or `--s3-bucket`, made under an earlier set of removed fields, or still carrying a removed field or a caller-set value outside its class, a retention rule or pack source this verifier does not read, a retirement receipt whose signature no key checks, a supplied retention policy whose format, rule or signature format this verifier does not read, a restored backup's section it cannot read, a system package or a monthly evidence package checked without `--attestation-key`, a monthly evidence package in a format this verifier does not read, `--retention-policy` without `--retention-policy-key` (or the other way round), or a pack read online from a store other than the one its manifest names. |
 | `3` | The records verified, but the pack is unsigned, so nothing shows who produced the manifest. |
 | `4` | Integrity passed, coverage not established. Every record verified, but the pack does not reach a sequence the chain is known to have reached: the pack claims the whole chain up to its head and a verified chain-head anchor, or a chain head the gateway signed, names a later head, the pack stops before the sequence you passed with `--require-through`, or it stops before a head its control plane witnessed (`--witness`). An AI system package also exits `4` when the control plane could not establish its coverage for part of the period, or when a run holds no proof that it held nothing of a route or scope at a root inside the time the system had it (see "AI system packages" below). Not a pass, and not a tampering verdict (see "Local-chain evidence" below). |
 | `5` | Uncovered records (AI system packages only). Every record verified and the package is complete as far as the run registry proves it, but some records were sealed after the last anchored root that proves their chain, or a run that is still open has no anchored root as late as the end of the period. Both are listed and not proven complete (see "AI system packages" below). |
@@ -120,7 +120,7 @@ A **pack** is what a Meilynx proxy's `integrity-pack` command produces:
 | `manifest.json.sigstore.json` | Present on a signed pack: a Sigstore bundle holding a keyless cosign signature over `manifest.json`, the signing certificate, and the Rekor transparency-log proof |
 | `records/anchors/<seq>.json` and `records/anchors/<seq>.<witness>.tsr` | Present on an anchored chain: the chain-head statement the proxy timestamped, and one RFC 3161 token per witness |
 | `evidence-keys/attestations.json` and `records/head-signatures/<seq>.json` | Present on a pack from a gateway with an evidence key: the control plane's attestations of that key, and the chain heads the gateway signed (see "Gateway evidence key" below) |
-| `evidence-keys/run-coverage.json` | Optional, for a chain of evidence format v2 that was open when the project approved a new key after a loss: proof of how far the chain had got by then ([SPEC.md](SPEC.md) §13.1) |
+| `evidence-keys/run-coverage.json` | Optional, for a chain of evidence format v2 that was open when the project approved a new key that the old one signed no rotation to: proof of how far the chain had got by then ([SPEC.md](SPEC.md) §13.1) |
 | `records/control-plane/<seq>.json` | Present on a pack whose manifest (1.3 and later) carries the control-plane chain: the control plane's own record of the human actions a decision involved, one JSON object per record, verified from its genesis and checked against each decision receipt in the pack that cites one of its records ([SPEC.md](SPEC.md) §6.3) |
 
 Records are exported alongside the manifest with
@@ -270,10 +270,12 @@ of a pack that claims the whole chain is "coverage not established" (exit
 What does not fail: a gateway that lost its key, or whose new key waits for
 the project's approval, records why it stopped signing, and its records after
 that point are unsigned. The verifier accepts them by hash only and says so;
-a pack built in that state exits `3`, or `0` with `--allow-unsigned`. A key that replaced a
-lost one after the project acknowledged the loss is credited from the
-sequence the acknowledgement names, and the verdict prints a
-`KEY DISCONTINUITY` line. In a chain of evidence format v2, it is credited
+a pack built in that state exits `3`, or `0` with `--allow-unsigned`. A new
+key that the old one signed no rotation to is credited once the organization
+approved it, from the sequence its attestation names, and the verdict prints a
+`KEY DISCONTINUITY` line. The line says the old key was lost only when the
+chain sealed that. Otherwise the key was replaced or lost, and the line says
+the records do not show which. In a chain of evidence format v2, it is credited
 with the records the pack shows were sealed after that approval. The rest are
 listed as `NOT ATTESTED` and not counted ([SPEC.md](SPEC.md) §13.1).
 
@@ -703,9 +705,51 @@ A token from a witness it has no root for exits `2`; pass that root with
 line, and the verdict does not change: only the gateway's own clock says when
 that root was signed.
 
+A gateway numbers the answers it gives for an AI system. When it could not
+seal the record of an answer, it seals a marker in the same chain that stands
+for it. A chain or package with markers passes, and its verdict line says how
+many answers have no record:
+
+```
+OK: all 4 events verified, and the manifest signature verified. 2 answer(s) NOT RECORDED, in 1 gap marker(s).
+```
+
+A number with neither a record nor a marker fails (exit `1`). When the gateway
+lost count over an interval, the line says the number is `UNKNOWN`, and never
+gives zero for it ([SPEC.md](SPEC.md) §13.7).
+
 A pass says the package is complete as presented and signed. A system package
 writes no receipt; verify a chain pack on its own for one. The format and
 every rule are in [SPEC.md](SPEC.md) §13.
+
+## Monthly evidence packages
+
+An organization can send a report each month as an evidence package: a report
+and its anchors. It is a ZIP archive with `report.pdf`, one anchor file (a
+witness file, see "Witness files") per self-hosted gateway, and a signed
+`package-manifest.json`. Check it on its own, with the attestation key the
+organization gave you:
+
+```bash
+python3 verify-pack.py --evidence-package package.zip \
+  --attestation-key attestation-key.jwk
+```
+
+- `0`: the manifest is signed by that key, and the report and the anchor files
+  are the ones that were signed together. None is missing, added or changed.
+- `1`: something is missing, added or changed, or the signature is not by the
+  key you passed. The output names each file.
+- `2`: the package cannot be evaluated. You passed no `--attestation-key`, or
+  the package has a format this verifier does not read.
+
+A gateway without an anchor file is listed with the reason. A gateway that
+Meilynx hosts never has one.
+
+The package holds no records: they stay with the organization. An anchor file
+shows the state of a gateway's audit trail at the times stated in it, and says
+nothing about what the report says. To check records against it, take the
+anchor file out of the package and pass it as `--witness` with an Integrity
+Pack of its gateway. The format is in [SPEC.md](SPEC.md) §14.
 
 ## Further checks
 
@@ -829,8 +873,9 @@ It does **not** prove:
   deployment property (routing enforcement), not a chain property. The
   verifier reports a shortfall only when it holds evidence of one (exit `4`,
   see "Local-chain evidence"). An AI system package goes further: it proves
-  that no chain its runs registered for the system is missing (see "AI
-  system packages").
+  that no chain its runs registered for the system is missing, and says how
+  many of the answers its gateways numbered have no record (see "AI system
+  packages").
 - for a local-chain pack, that the records were never rewritten before the
   pack was built. Its store is not write-once; anchors bound what could have
   changed (see "Local-chain evidence").
@@ -871,8 +916,8 @@ pack and the AI system package). It declares the pack features it checks in
 `witness-file-v1`, `verification-receipt-v1`, `context-provenance-v1`,
 `provenance-verifications-v1`, `judgment-verdicts-v4`,
 `retention-retirement-v1`, `judgment-verdicts-v5`, `pack-source-v1`,
-`restored-backup-evidence-v1`, `retention-policy-v1`, `evidence-format-v2`
-and `system-package-v1`.
+`restored-backup-evidence-v1`, `retention-policy-v1`, `evidence-format-v2`,
+`system-package-v1`, `evidence-package-v1` and `evidence-answers-v1`.
 A record of an unknown
 version or kind fails verification rather than being skipped; a manifest of
 an unknown version, storage layout, evidence class or content claim is
