@@ -16,7 +16,7 @@ source section (§6.12), the signed retention policy a retirement names
 customer-conditions verdict (§10), record signatures (§11), the gateway
 evidence key (§12), evidence format v2 with its chain packs and AI system
 packages (§13) and monthly evidence packages (§14), as read by
-`verify-pack.py` 0.31.0. A chain written before the
+`verify-pack.py` 0.32.0. A chain written before the
 segment rollout is per-record, and its packs carry manifest 1.0 or 1.1.
 
 ## 1. Records
@@ -1175,9 +1175,9 @@ and its scope, or describes an AI system package:
   "control_plane": { … present on 1.3; on 1.4 to 1.6 when the pack carries that chain, §6.3 … },
   "decision_receipts": [ … present when the pack holds decision receipts, §6.4 … ],
   "evidence_class": "<label>",                        … present on 1.4; optional on 1.5 and 1.6, §6.5 …
-  "content": "stripped",                              … present on 1.5 only, §6.6 …
-  "removed_fields": [ … ],                            … present on 1.5 only, §6.6 …
-  "stubs": [ … ],                                     … optional on 1.5 only, §6.6 …
+  "content": "stripped",                              … present on 1.5; on 2.0 when the pack of a v2 chain is stripped, §6.6 …
+  "removed_fields": [ … ],                            … present with content, §6.6 …
+  "stubs": [ … ],                                     … optional with content, §6.6 …
   "retirements": [ … ],                               … present on 1.6 only, §6.11 …
   "source": { … },                                    … optional, §6.12 …
   "events": [
@@ -1534,7 +1534,7 @@ or anything about records sealed after the backup. The restore test is the
 gateway's own statement, and the pack is unsigned. A verifier before 0.19.0
 is cannot evaluate (exit 2) on the class.
 
-### 6.6 Content-stripped packs (manifest 1.5)
+### 6.6 Content-stripped packs (manifest 1.5, or 2.0 of a v2 chain)
 
 A 1.5 manifest describes a pack whose records carry no captured content, no
 personal data and no free text, for a reader who is entitled to the evidence
@@ -1546,6 +1546,9 @@ a member of a nested object):
 `identity.asserted`, `mcp_event.finding_summary`, `messages`,
 `policy_reason`, `raw_request`, `raw_response`, `response_text`,
 `route_reason`, `tags_json`, `tool_calls`, `trace_id`, `workflow`.
+
+From 0.32.0 the manifest 2.0 of one v2 chain may carry the same members, and
+this section then applies to its pack (§13.2).
 
 From 0.25.0 the set holds seventeen fields. A 1.5 pack made under the
 earlier nine-field set (`customer_id`, `end_user_id`, `identity.asserted`,
@@ -1592,7 +1595,8 @@ holding exactly `sequence_number`, `event_hash`, `previous_hash` and
 ```
 
 `reason` is one of `sealed_personal_identifier`, `email_address`,
-`sealed_caller_text` or `unreadable_record`; `field` names the field that forced the stub. The list,
+`sealed_caller_text` or `unreadable_record`; `field` names the field that forced the stub. The stub of
+a v2 record has `schema_version` `"v2"` and no `attribution`. The list,
 when present, is non-empty, in ascending sequence order with no repeat, and
 names only sequences in `events[]`.
 
@@ -1600,10 +1604,10 @@ names only sequences in `events[]`.
 
 | Finding | Verdict |
 |---|---|
-| `content` is not `stripped`, `removed_fields` is not exactly the set above, `stubs` is malformed or names an unknown reason, or any of the three keys appears on a manifest other than 1.5 | Cannot evaluate (exit 2) |
+| `content` is not `stripped`, `removed_fields` is not exactly the set above, `stubs` is malformed or names an unknown reason, a manifest carries some of the three keys without `content` and `removed_fields`, or any of the three appears on a manifest other than 1.5 and the 2.0 of one v2 chain | Cannot evaluate (exit 2) |
 | The pack is read with `--bucket` or `--s3-bucket` | Cannot evaluate (exit 2): the bucket holds the full records, which are not what the manifest describes |
 | A record (or stub) still carries a removed field, a non-null `auth_session.user_email`, or a sealed value outside its class | Cannot evaluate (exit 2) at that sequence, after the walk; a chain failure outranks it |
-| A stub holds a member other than the four, lacks one, names another sequence, or its `event_hash` differs from the entry's `stored_event_hash` or `recomputed_event_hash` (on a signed pack the entry must carry `recomputed_event_hash`) | Fail (exit 1) at that sequence |
+| A stub holds a member other than the four, lacks one, names another sequence, names v2 in an earlier chain or an earlier version in a v2 chain (0.32.0), or its `event_hash` differs from the entry's `stored_event_hash` or `recomputed_event_hash` (on a signed pack the entry must carry `recomputed_event_hash`) | Fail (exit 1) at that sequence |
 | A stub's `previous_hash` does not link to the record before it, or the record after it does not link to the stub's `event_hash` | Fail (exit 1): chain break |
 | A stub whose `reason` is `unreadable_record` | Fail (exit 1): the stub stands for a record that does not parse, and nothing attests its hash |
 
@@ -2966,6 +2970,13 @@ scope, with the 1.6 members as in 1.6 plus a `chain` object:
 - for an earlier chain (`hash_version` `"v1"`): exactly `chain_id` (a v1
   chain id) and `scope_id`.
 
+The pack of a v2 chain may be content-stripped (0.32.0). Its manifest then
+carries `content`, `removed_fields` and an optional `stubs` list, with the
+meaning and the checks of §6.6. The record's `attribution` is never removed.
+A manifest of kind `system`, or one with `hash_version` `"v1"`, that carries
+any of the three is cannot evaluate (exit 2). `content-stripped-v2` in
+`VERIFIER_CAPABILITIES` declares this; an earlier verifier exits 2.
+
 A v2 chain pack carries no `anchoring` section: its heads are anchored
 through its run's registry roots, which its system package carries (§13.4).
 The verifier prints a `CHAIN:` line naming the chain, its run, its sealer
@@ -2999,7 +3010,10 @@ with `--attestation-key` (the cell's attestation key). `--records`,
 `--bucket`, `--s3-bucket` and `--evidence-keys` are refused, and a system
 package writes no receipt (`--receipt` is cannot evaluate; verify a chain
 pack on its own for one). Each chain pack under `scopes/` is verified as in
-§13.2; one that carries no `evidence-keys/` is read with the package's.
+§13.2; one that carries no `evidence-keys/` is read with the package's. A
+chain pack under `scopes/` holds full records. The verifier names a
+content-stripped one in a `CANNOT EVALUATE` line and does not read it, so its
+chain counts as absent from the package.
 
 **Control-plane statements** are envelopes of a `statement`, its optional
 `sha256`, a `key_id` and an ECDSA P-256 `signature` over SHA-256 of the

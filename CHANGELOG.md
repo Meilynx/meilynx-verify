@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.32.0 (2026-12-26)
+
+- `verify-pack.py` from meilynx-proxy `main` (`3966003a`), byte-identical.
+- **Who this reaches.** A reader of a content-stripped pack of a chain in
+  evidence format v2. Any other pack a Meilynx gateway writes gives the same
+  verdict as under 0.31.0.
+- **A content-stripped pack of a v2 chain now verifies** (SPEC §6.6, §13.2).
+  Its manifest 2.0 carries the same signed claim as a 1.5 manifest: `content`,
+  `removed_fields` and an optional `stubs` list. The records verify from their
+  sealed digests, and the verdict line ends with `[content: stripped]`. Before,
+  the pack could not be evaluated (exit 2), with `manifest 2.0 carries content,
+  removed_fields, which only 1.5 defines`.
+  - A manifest that says `content: stripped` and does not list exactly the
+    removed fields of SPEC §6.6 cannot be evaluated (exit 2). The same goes
+    for a record that still carries one of them.
+  - Only the pack of one v2 chain may carry the claim. On an AI system package,
+    or on a manifest 2.0 of an earlier chain, it cannot be evaluated (exit 2).
+  - A number that a stub's record may carry is counted as an answer in a
+    record the pack does not hold (SPEC §13.7), never as missing.
+- **A stub must name its chain's record format.** A hash-only stub that names
+  v2 in an earlier chain, or an earlier version in a v2 chain, fails (exit 1).
+  0.31.0 did not check this in a 1.5 pack.
+- **An AI system package does not take a content-stripped chain pack** (SPEC
+  §13.3). Its completeness is checked on full records. The verifier says so in
+  a `CANNOT EVALUATE` line and does not read that pack, so its chain counts as
+  absent from the package.
+- One new capability, `content-stripped-v2`. No new flag, record version,
+  manifest version or exit code.
+- `--self-test`: 369 assertions pass (368 in 0.31.0).
+- The witness receipt example bumped to 0.32.0.
+
 ## 0.31.0 (2026-12-26)
 
 - `verify-pack.py` from meilynx-proxy `main` (`f8948179`), byte-identical.

@@ -134,11 +134,11 @@ Monthly evidence packages (`meilynx.evidence_package.v1`):
     file, take it out of the package and pass it as --witness with an
     Integrity Pack of its gateway.
 
-Content-stripped Exchange pack (manifest 1.5):
+Content-stripped Exchange pack (manifest 1.5, or 2.0 of a v2 chain):
     A pack an Evidence Exchange subscriber receives carries no captured
     content, no personal data and no free text (findings, policy
     and routing reasons, caller labels and the context provenance list are
-    removed too). Its 1.5 manifest says `content: stripped`
+    removed too). Its manifest says `content: stripped`
     and lists `removed_fields` (STRIPPED_FIELDS below), inside the signed
     bytes. None of those fields is in any record version's hash, so every
     record still recomputes to its stored hash, and a record that sealed its
@@ -153,7 +153,9 @@ Content-stripped Exchange pack (manifest 1.5):
     STUB_FIELDS and nothing of its body, listed with the reason in the
     manifest's `stubs`. The verifier checks that a stub's event_hash is the
     one the manifest signs and that the chain links through it, without
-    recomputing its hash; it prints a STUB line for each, counts them on the
+    recomputing its hash. In a v2 chain a stub names format v2, and the
+    answer number its record may carry is counted as held in a record the pack
+    does not show, never as missing. The verifier prints a STUB line for each, counts them on the
     verdict, and fails (exit 1) a stub whose hashes break the link or that
     carries more than its coordinates. A stripped pack is verified from its
     own records (--records); --bucket would read the holder's full records
@@ -351,7 +353,7 @@ Exit codes (the same in --bucket and --records mode; when several apply,
        schema_version, storage_layout, evidence_class, signature method or
        bundle format (update this verifier), a pack signed by a per-tenant
        signer checked without --certificate-identity, an unusable
-       --trusted-root, a content-stripped pack (manifest 1.5) whose content
+       --trusted-root, a content-stripped pack (manifest 1.5 or 2.0) whose content
        claim or removed-field list this verifier does not read, whose records
        still carry a removed field, or that is checked with --bucket, a
        --conditions-sha256 verdict whose acceptance is not in the pack and
@@ -438,7 +440,9 @@ SUPPORTED_HASH_VERSIONS = {"v1", "v2"}
 # plus the `chain` object: a v2 chain's claims, or a legacy chain's v1 id and
 # its scope, the version-1 project), or a system package (`kind: system`): a
 # set of chain packs under scopes/, with the registry's signed roots and
-# proofs and the control plane's statements, checked for completeness.
+# proofs and the control plane's statements, checked for completeness. A 2.0
+# manifest of a v2 chain is a content-stripped pack when it carries `content`,
+# `removed_fields` and an optional `stubs` list, as in 1.5.
 MANIFEST_V2 = "2.0"
 MANIFEST_KIND_CHAIN = "chain"
 MANIFEST_KIND_SYSTEM = "system"
@@ -574,6 +578,8 @@ EVIDENCE_MODE_INDEX_FIELDS = ("sequence", "mode", "source")
 # Exchange pack from the sealed digests, refuses one that still carries a
 # removed field, links the chain through hash-only stubs, and prints the
 # content line and the stub count on every verdict.
+# `content-stripped-v2` reads the same claim in a manifest 2.0 chain pack, so
+# a stripped pack of a v2 chain verifies from its sealed digests too.
 # `customer-conditions-v1` gives the
 # customer-conditions verdict for `--conditions-sha256`: the acceptance on
 # the control-plane chain, the window's records sealed under the compiled
@@ -696,9 +702,10 @@ VERIFIER_CAPABILITIES = frozenset(
      "verification-receipt-v1", "context-provenance-v1", "provenance-verifications-v1",
      "judgment-verdicts-v4", "retention-retirement-v1", "judgment-verdicts-v5", "pack-source-v1",
      "restored-backup-evidence-v1", "retention-policy-v1", "evidence-format-v2", "system-package-v1",
-     "evidence-package-v1", "evidence-answers-v1"}
+     "evidence-package-v1", "evidence-answers-v1", "content-stripped-v2"}
 )
-# The stripped profile of a manifest 1.5 Exchange pack. Mirror of
+# The stripped profile of an Exchange pack (manifest 1.5, or 2.0 of a v2
+# chain). Mirror of
 # `exchange::STRIPPED_FIELDS` / `WITHHELD_FIELDS` / `STUB_FIELDS` /
 # `STUB_REASONS` in the meilynx-integrity-pack crate (a drift catcher there
 # pins the four sets and the schema's enums). STRIPPED_FIELDS are removed
@@ -10307,10 +10314,11 @@ def manifest_references_objects(manifest):
 STUB_EVENT_ID = object()
 
 
-def stub_problems(stub, seq, entry, require_manifest_hash=False):
+def stub_problems(stub, seq, entry, require_manifest_hash=False, v2_chain=False):
     """What is wrong with a hash-only stub at `seq` against its
     manifest entry: members other than STUB_FIELDS, a missing hash, another
-    sequence, or an event_hash that is not the one the manifest signs."""
+    sequence, a record format that is not its chain's, or an event_hash that
+    is not the one the manifest signs."""
     if not isinstance(stub, dict):
         return ["a hash-only stub is a JSON object"]
     problems = []
@@ -10323,6 +10331,9 @@ def stub_problems(stub, seq, entry, require_manifest_hash=False):
         problems.append(f"it has no {', '.join(missing)}")
     if stub.get('sequence_number') != seq:
         problems.append(f"it says sequence_number {stub.get('sequence_number')!r}")
+    if is_record_v2(stub) != v2_chain:
+        problems.append(f"it names record format {stub.get('schema_version') or 'v1'!r}, and its chain holds "
+                        f"{'only' if v2_chain else 'no'} v2 records")
     stub_hash = stub.get('event_hash')
     manifest_recomputed = entry.get('recomputed_event_hash', '')
     if require_manifest_hash and not manifest_recomputed:
@@ -11238,7 +11249,7 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                        f"nothing in the pack attests its hash.")
                 all_passed = False
                 continue
-            problems = stub_problems(event, seq, entry, require_manifest_hash)
+            problems = stub_problems(event, seq, entry, require_manifest_hash, v2_chain is not None)
             if link_targets and stub_prev not in link_targets:
                 expected = ' or '.join(f"{h[:16]}..." for h in sorted(link_targets))
                 problems.append(f"chain break. previous_hash={stub_prev[:16]}... expected={expected}")
@@ -14733,11 +14744,13 @@ def required_coverage_status(manifest, require_through):
 # read: each is reported and its answers are counted as not recorded, and an
 # answer the gateway numbered with no record and no marker fails. An earlier
 # version refuses a chain whose records carry answer numbers.
+# Since 0.32.0 a content-stripped pack of a v2 chain (manifest 2.0 with the
+# 1.5 content claim) is read. An earlier version refuses it (exit 2).
 #
 # --receipt FILE writes what the run concluded as a content-free JSON
 # receipt (`meilynx.verification_receipt.v1`, RFC 8785 bytes).
 
-VERIFIER_VERSION = "0.31.0"
+VERIFIER_VERSION = "0.32.0"
 WITNESS_MANIFEST_FORMAT = "meilynx.witness_manifest.v1"
 WITNESS_MANIFEST_NAME = "witness-manifest.json"
 WITNESS_SIGNATURE_DOMAIN = WITNESS_MANIFEST_FORMAT.encode("ascii") + b"\x00"
@@ -15688,53 +15701,59 @@ def evidence_class_suffix(manifest):
 
 
 def stubs_problem(manifest):
-    """None when a 1.5 manifest's `stubs` is absent, or lists
+    """None when a stripped manifest's `stubs` is absent, or lists
     distinct sequences of the pack's events in order, each with a reason this
     verifier reads and a field path; else the problem."""
     stubs = manifest.get("stubs")
     if stubs is None:
         return None
+    version = manifest.get("schema_version")
     if not isinstance(stubs, list) or not stubs:
-        return "manifest 1.5 stubs is not a non-empty list"
+        return f"manifest {version} stubs is not a non-empty list"
     listed = {e.get("sequence") for e in manifest.get("events", []) if isinstance(e, dict)}
     previous = None
     for stub in stubs:
         if not isinstance(stub, dict) or set(stub) != {"sequence", "reason", "field"}:
-            return "manifest 1.5 stubs entry is not {sequence, reason, field}"
+            return f"manifest {version} stubs entry is not {{sequence, reason, field}}"
         seq = stub["sequence"]
         if isinstance(seq, bool) or not isinstance(seq, int) or seq not in listed:
-            return f"manifest 1.5 stub sequence {seq!r} is not a sequence of this pack's events"
+            return f"manifest {version} stub sequence {seq!r} is not a sequence of this pack's events"
         if previous is not None and seq <= previous:
-            return "manifest 1.5 stubs are not distinct sequences in order"
+            return f"manifest {version} stubs are not distinct sequences in order"
         previous = seq
         if stub["reason"] not in STUB_REASONS:
-            return (f"manifest 1.5 stub reason {stub['reason']!r} is not one this verifier reads "
+            return (f"manifest {version} stub reason {stub['reason']!r} is not one this verifier reads "
                     f"({', '.join(STUB_REASONS)}). Re-run with an updated verifier.")
         if not isinstance(stub["field"], str) or not stub["field"]:
-            return "manifest 1.5 stub field must be a non-empty string"
+            return f"manifest {version} stub field must be a non-empty string"
     return None
 
 
 def manifest_content_error(manifest):
     """None when the manifest's content claim is where its version
-    says (exactly in 1.5) and is the stripped profile this verifier reads,
-    else the message to print before exiting 2. A claim is never ignored: an
-    unknown content value, a removed-field list that is not this verifier's,
-    a malformed stub list, or the fields on an earlier version cannot be
-    evaluated."""
+    says (always in 1.5; in 2.0 only on the pack of one v2 chain) and is the
+    stripped profile this verifier reads, else the message to print before
+    exiting 2. A claim is never ignored: an unknown content value, a
+    removed-field list that is not this verifier's, a malformed stub list, one
+    of the fields without the others, or the fields on another version cannot
+    be evaluated."""
     version = manifest.get("schema_version", "1.0")
     present = [k for k in ("content", "removed_fields", "stubs") if k in manifest]
-    if version != "1.5":
-        if present:
-            return f"manifest {version} carries {', '.join(present)}, which only 1.5 defines"
+    if not present and version != "1.5":
         return None
+    if version == MANIFEST_V2:
+        if manifest.get("kind") != MANIFEST_KIND_CHAIN or manifest.get("hash_version") != RECORD_V2_SCHEMA_VERSION:
+            return (f"manifest {version} carries {', '.join(present)}, which only the pack of one v2 chain "
+                    f"defines")
+    elif version != "1.5":
+        return f"manifest {version} carries {', '.join(present)}, which only 1.5 and {MANIFEST_V2} define"
     if manifest.get("content") != CONTENT_STRIPPED:
-        return (f"manifest 1.5 content {manifest.get('content')!r} is not one this verifier reads "
+        return (f"manifest {version} content {manifest.get('content')!r} is not one this verifier reads "
                 f"({CONTENT_STRIPPED!r}). Re-run with an updated verifier.")
     removed = manifest.get("removed_fields")
     if (not isinstance(removed, list) or not all(isinstance(f, str) for f in removed)
             or len(set(removed)) != len(removed) or set(removed) != set(STRIPPED_FIELDS)):
-        return (f"manifest 1.5 removed_fields {removed!r} is not the stripped profile this verifier reads "
+        return (f"manifest {version} removed_fields {removed!r} is not the stripped profile this verifier reads "
                 f"({', '.join(STRIPPED_FIELDS)}). Re-run with an updated verifier.")
     return stubs_problem(manifest)
 
@@ -16353,7 +16372,7 @@ def retired_anchor_spans(retired):
 
 def pack_is_stripped(manifest):
     """Whether the manifest says its records are content-stripped."""
-    return manifest.get("schema_version") == "1.5" and manifest.get("content") == CONTENT_STRIPPED
+    return manifest.get("schema_version") in ("1.5", MANIFEST_V2) and manifest.get("content") == CONTENT_STRIPPED
 
 
 def manifest_stubs(manifest):
@@ -17548,6 +17567,25 @@ def _exchange_selftest_request_id(n):
     return f'5e1f7e57{n:024x}'
 
 
+def _exchange_selftest_shipped(records, stubbed):
+    """`records` as a stripped pack ships them: the removed fields taken out,
+    and each sequence in `stubbed` as its hash-only stub."""
+    shipped = []
+    for record in records:
+        if record['sequence_number'] in stubbed:
+            shipped.append({k: record[k] for k in STUB_FIELDS})
+            continue
+        out = json.loads(json.dumps(record))
+        for path in STRIPPED_FIELDS:
+            head, _, rest = path.partition('.')
+            if not rest:
+                out.pop(head, None)
+            elif isinstance(out.get(head), dict):
+                out[head].pop(rest, None)
+        shipped.append(out)
+    return shipped
+
+
 def _exchange_selftest_chain():
     """The TEST-ONLY chain above, sealed in full: (records, shipped records),
     where the shipped records are stripped and seq 3 is its hash-only stub."""
@@ -17591,20 +17629,7 @@ def _exchange_selftest_chain():
         record['previous_hash'] = prev
         record['event_hash'] = recompute_event_hash(record, seq, prev)
         prev = record['event_hash']
-    shipped = []
-    for record in records:
-        if record['sequence_number'] == _EXCHANGE_SELFTEST_STUB_SEQ:
-            shipped.append({k: record[k] for k in STUB_FIELDS})
-            continue
-        out = json.loads(json.dumps(record))
-        for path in STRIPPED_FIELDS:
-            head, _, rest = path.partition('.')
-            if not rest:
-                out.pop(head, None)
-            elif isinstance(out.get(head), dict):
-                out[head].pop(rest, None)
-        shipped.append(out)
-    return records, shipped
+    return records, _exchange_selftest_shipped(records, {_EXCHANGE_SELFTEST_STUB_SEQ})
 
 
 _EXCHANGE_SELFTEST_STUB = {'sequence': _EXCHANGE_SELFTEST_STUB_SEQ, 'reason': 'sealed_personal_identifier',
@@ -24987,6 +25012,12 @@ def walk_scope_packs(pkg, args):
                 or sub_manifest.get('kind') != MANIFEST_KIND_CHAIN:
             pkg.fail(f'{label}: a scope pack is a chain pack (manifest {MANIFEST_V2} of kind {MANIFEST_KIND_CHAIN})')
             continue
+        if pack_is_stripped(sub_manifest):
+            # The completeness rules read each record; a stripped pack's stubs
+            # hide some, and no generator puts one here.
+            pkg.cannot.append(f'CANNOT EVALUATE {label}: a scope pack of a package holds full records, and this one '
+                              f'is content-stripped')
+            continue
         own_keys = sub / EVIDENCE_KEYS_DIR
         keys_dir = None if own_keys.is_dir() or not shared_keys.is_dir() else shared_keys
         result = subprocess.run(_scope_pack_argv(args, sub / 'records', sub / 'manifest.json', keys_dir),
@@ -25892,7 +25923,9 @@ def evidence_v2_self_test():
     the head a return to v1 left read, and refused when malformed; the
     transition that ends a route's provisional chain read, and refused under
     another id, in another chain and as a move; the answers of a chain
-    accounted for once each, by a record or a marker."""
+    accounted for once each, by a record or a marker; a content-stripped pack
+    of a v2 chain read from its sealed digests."""
+    import contextlib
     ok = True
 
     def check(label, passed, what, detail=''):
@@ -26082,8 +26115,8 @@ def evidence_v2_self_test():
           'a project id in an earlier manifest or chain head reads as its scope id, and a 2.0 manifest naming a '
           'project_id is refused')
     check('49g', {'evidence-format-v2', 'system-package-v1'} <= VERIFIER_CAPABILITIES
-          and VERIFIER_VERSION == '0.31.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
-          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.31.0')
+          and VERIFIER_VERSION == '0.32.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
+          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.32.0')
 
     # How the runs of one gateway follow each other (C2, C9). The whole set of
     # accepted and refused shapes is contracts/evidence-v2/run-links.v1.json.
@@ -26185,6 +26218,61 @@ def evidence_v2_self_test():
     check('49j', answers_hold and answers_refused,
           'answers with no record are counted from their gap marker, and an unknown interval beside them; a number with '
           'no record and no marker, one accounted for twice and a reason outside the closed list are refused')
+
+    # A content-stripped pack of a v2 chain: the records of the Exchange
+    # self-test, sealed as records of the scope's chain with numbered answers.
+    # The record of answer 3 seals a caller's text and ships as a stub, beside
+    # the stub of the record that seals an email address.
+    claims = {k: v for k, v in scope.items() if k not in V2_ANSWER_CLAIMS}
+    records, prev = _exchange_selftest_chain()[0], genesis_v2_hash(scope['run_id'], chain)
+    for seq, record in enumerate(records):
+        numbered = {} if seq == 3 else dict(zip(V2_ANSWER_CLAIMS, (str(n) for n in (
+            (seq + 1, seq + 2, seq + 1) if seq < 3 else (seq, seq + 1, seq)))))
+        record.update(inner_schema_version=record['schema_version'], schema_version=RECORD_V2_SCHEMA_VERSION,
+                      attribution={**claims, **numbered}, previous_hash=prev)
+        prev = record['event_hash'] = recompute_event_hash(record, seq, prev)
+    stubs = [{'sequence': 2, 'reason': 'sealed_caller_text', 'field': 'join_context.agent_name'},
+             {'sequence': 3, 'reason': 'sealed_personal_identifier', 'field': 'auth_session.user_email'}]
+    shipped = _exchange_selftest_shipped(records, {2, 3})
+    pack = {'schema_version': MANIFEST_V2, 'kind': MANIFEST_KIND_CHAIN, 'hash_version': RECORD_V2_SCHEMA_VERSION,
+            'chain': {**{k: claims[k] for k in V2_CHAIN_FIXED_CLAIMS + V2_OPTIONAL_CLAIMS if k in claims},
+                      'registry_key': v2_registry_key(chain)},
+            'prefix': f'audit/{chain}.run_{scope["run_id"]}/', 'retirements': [], 'content': CONTENT_STRIPPED,
+            'removed_fields': list(STRIPPED_FIELDS), 'stubs': stubs,
+            'events': [{'sequence': r['sequence_number'], 'stored_event_hash': r['event_hash'],
+                        'recomputed_event_hash': r['event_hash']} for r in shipped]}
+
+    def walked(recs, manifest=pack):
+        kept, counts, out = [], {}, io.StringIO()
+        with contextlib.redirect_stdout(out):
+            passed = verify_manifest_with(lambda seq: json.dumps(recs[seq]).encode('utf-8'), manifest,
+                                          stripped=frozenset(STRIPPED_FIELDS), cannot_evaluate_out=kept,
+                                          stubs=manifest_stubs(manifest), answers_out=counts)
+        return passed, kept, counts, out.getvalue()
+
+    def changed_at(seq, **members):
+        return [dict(r, **members) if r['sequence_number'] == seq else r for r in shipped]
+
+    passed, kept, counts, out = walked(shipped)
+    reads = (passed and not kept and manifest_content_error(pack) is None and manifest_v2_error(pack) is None
+             and 'STUB seq=2 ' in out and 'STUB seq=3 ' in out
+             and [counts[k] for k in ('recorded', 'not_recorded', 'not_held', 'still_open')] == [3, 0, 1, 0]
+             and content_suffix(pack) == ' [content: stripped; 2 hash-only stubs]')
+    misplaced = [manifest_content_error(m) for m in (
+        dict(pack, kind=MANIFEST_KIND_SYSTEM), dict(pack, hash_version='v1'), dict(pack, content='full'),
+        dict(pack, removed_fields=list(STRIPPED_FIELDS)[1:]), {k: v for k, v in pack.items() if k != 'content'},
+        {k: v for k, v in pack.items() if k not in ('content', 'removed_fields')})]
+    unlisted = walked(shipped, dict(pack, stubs=stubs[1:]))
+    v1_stub = walked(changed_at(2, schema_version='v1.12'))
+    kept_body = walked(changed_at(1, messages=records[1]['messages']))
+    moved = walked(changed_at(1, attribution={**shipped[1]['attribution'], 'scope_id': 'another'}))
+    refused = (all(misplaced) and not unlisted[0] and not v1_stub[0] and 'its chain holds only v2 records' in v1_stub[3]
+               and any(seq == 1 and 'carries messages' in p for seq, p in kept_body[1]) and not moved[0])
+    check('49k', reads and refused,
+          'a content-stripped pack of a v2 chain verifies from its sealed digests and links through its stubs, the '
+          'answer a stub may hold counted as not held; the claim on a system package or a version-1 chain, a part of '
+          'the claim, a stub of another record format, a stub the manifest does not list, a removed field left in a '
+          'record and a changed claim are refused', f'{passed} {kept} {counts} {misplaced} {out}')
     return ok
 
 
@@ -26703,7 +26791,7 @@ def main():
         print(line)
     stripped = frozenset(STRIPPED_FIELDS) if pack_is_stripped(manifest) else frozenset()
     if stripped and (args.bucket or args.s3_bucket):
-        print("ERROR: this pack's records are content-stripped (manifest 1.5); --bucket would read the holder's "
+        print("ERROR: this pack's records are content-stripped; --bucket would read the holder's "
               "full records, which are not what the manifest describes. Verify the pack's own records with "
               "--records.", file=sys.stderr)
         finish(EXIT_CANNOT_EVALUATE)
