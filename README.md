@@ -74,10 +74,10 @@ Exit codes, the same online and offline:
 | Code | Meaning |
 |---|---|
 | `0` | Every record verified, and on a signed pack the signature too. An unsigned pack reaches `0` only with `--allow-unsigned`, and the output still says authenticity is not established. |
-| `1` | Verification failed. The output names the first record that failed and why (hash mismatch, chain break, missing record, unknown record kind, two stored copies of one record that differ), why the signature failed, which chain-head anchor failed and why, which gateway evidence-key check failed (see "Gateway evidence key" below), which witnessed head the pack contradicts (see "Witness files" below), which signed retention policy or retirement receipt failed the policy check (see "Further checks"), which numbered answer has neither a record nor a marker (see "AI system packages" below), which file of a monthly evidence package is missing, added or changed (see "Monthly evidence packages" below), or why a restored backup's section fails (see "Local-chain evidence"). |
-| `2` | This verifier cannot evaluate the pack: an unsupported hash version, manifest version, storage layout, evidence class, content claim, signature method or bundle format (use a newer release), an unusable `--trusted-root`, an anchor from a witness with no trust root (pass `--tsa-root`), a timestamp token beside a run registry's anchor that has no trust root or cannot be parsed, a pack signed by a per-tenant signer checked without `--certificate-identity`, a pack or export signed by a gateway evidence key checked with neither `--attestation-key` nor `--gateway-key`, a pack with record signatures no key checked (pass every key the chain was signed with, see "Gateway evidence key"), a content-stripped pack read with `--bucket` or `--s3-bucket`, made under an earlier set of removed fields, or still carrying a removed field or a caller-set value outside its class, a retention rule or pack source this verifier does not read, a retirement receipt whose signature no key checks, a supplied retention policy whose format, rule or signature format this verifier does not read, a restored backup's section it cannot read, a system package or a monthly evidence package checked without `--attestation-key`, a monthly evidence package in a format this verifier does not read, `--retention-policy` without `--retention-policy-key` (or the other way round), or a pack read online from a store other than the one its manifest names. |
+| `1` | Verification failed. The output names the first record that failed and why (hash mismatch, chain break, missing record, unknown record kind, two stored copies of one record that differ), what in the manifest's list of records failed (a missing sequence number, a sequence listed twice, a sequence outside the range the manifest states, an entry that states another hash than its record's), why the signature failed, which chain-head anchor failed and why, which gateway evidence-key check failed (see "Gateway evidence key" below), which witnessed head the pack contradicts (see "Witness files" below), which signed retention policy or retirement receipt failed the policy check (see "Further checks"), which numbered answer has neither a record nor a marker (see "AI system packages" below), which file of a monthly evidence package is missing, added or changed (see "Monthly evidence packages" below), why a restored backup's section fails (see "Local-chain evidence"), or why the closing entry in the pack contradicts the pack (see "Further checks"). |
+| `2` | This verifier cannot evaluate the pack: an unsupported hash version, manifest version, storage layout, evidence class, content claim, signature method or bundle format (use a newer release), an unusable `--trusted-root`, an anchor from a witness with no trust root (pass `--tsa-root`), a timestamp token beside a run registry's anchor that has no trust root or cannot be parsed, a pack signed by a per-tenant signer checked without `--certificate-identity`, a pack or export signed by a gateway evidence key checked with neither `--attestation-key` nor `--gateway-key`, a pack with record signatures no key checked (pass every key the chain was signed with, see "Gateway evidence key"), a content-stripped pack read with `--bucket` or `--s3-bucket`, made under an earlier set of removed fields, or still carrying a removed field or a caller-set value outside its class, a retention rule or pack source this verifier does not read, a retirement receipt whose signature no key checks, a supplied retention policy whose format, rule or signature format this verifier does not read, a restored backup's section or a chain's closing entry it cannot read, a system package or a monthly evidence package checked without `--attestation-key`, a monthly evidence package in a format this verifier does not read, `--retention-policy` without `--retention-policy-key` (or the other way round), or a pack read online from a store other than the one its manifest names. |
 | `3` | The records verified, but the pack is unsigned, so nothing shows who produced the manifest. |
-| `4` | Integrity passed, coverage not established. Every record verified, but the pack does not reach a sequence the chain is known to have reached: the pack claims the whole chain up to its head and a verified chain-head anchor, or a chain head the gateway signed, names a later head, the pack stops before the sequence you passed with `--require-through`, or it stops before a head its control plane witnessed (`--witness`). An AI system package also exits `4` when the control plane could not establish its coverage for part of the period, or when a run holds no proof that it held nothing of a route or scope at a root inside the time the system had it (see "AI system packages" below). Not a pass, and not a tampering verdict (see "Local-chain evidence" below). |
+| `4` | Integrity passed, coverage not established. Every record verified, but the pack stops before a sequence the chain is known to have reached or one you asked for, or none of its records could be compared with a witnessed head: the pack claims the whole chain up to its head and a verified chain-head anchor, or a chain head the gateway signed, names a later head, the pack stops before the sequence you passed with `--require-through`, or, with `--witness`, it stops before a head its control plane witnessed or holds no record a witnessed head that counts could be compared with. A pack also exits `4`, unless another check gives `1` or `2`, when its manifest lists no records (unless its ledger names a retirement receipt, exit `1`), when it stops before the end of the range its own manifest states, and when the closing entry in it (`chain-finalized.json`) counts records after the pack's last one, or does not count the pack's last records (see "Further checks"). An AI system package also exits `4` when the control plane could not establish its coverage for part of the period, or when a run holds no proof that it held nothing of a route or scope at a root inside the time the system had it (see "AI system packages" below). Not a pass, and not a tampering verdict (see "Local-chain evidence" below). |
 | `5` | Uncovered records (AI system packages only). Every record verified and the package is complete as far as the run registry proves it, but some records were sealed after the last anchored root that proves their chain, or a run that is still open has no anchored root as late as the end of the period. Both are listed and not proven complete (see "AI system packages" below). |
 
 When more than one applies, `1` outranks `2`, `2` outranks `4`, `4`
@@ -263,9 +263,9 @@ that is not the key you pinned, a chain whose every signature is under a key it
 says was held back, a key that took over from another without a
 rotation the old key signed or an acknowledged loss, an edited record,
 manifest or signed head, and a signed head that names another hash than the
-pack's record at that sequence. A verified signed head after the last record
+pack's record, or its hash-only stub, at that sequence. A verified signed head after the last record
 of a pack that claims the whole chain is "coverage not established" (exit
-`4`), as an anchor is.
+`4`).
 
 What does not fail: a gateway that lost its key, or whose new key waits for
 the project's approval, records why it stopped signing, and its records after
@@ -412,21 +412,22 @@ prints
 
 ```
 COVERAGE anchor seq=4: a verified anchor (…) names chain … at seq=4, after this pack's last record seq=2; …
-COVERAGE NOT ESTABLISHED through seq=4: every anchor this pack holds verified, but it claims chain … only up to its head at seq=2, …
+COVERAGE NOT ESTABLISHED through seq=4: no anchor of this pack failed, but it claims chain … only up to its head at seq=2, …
 INTEGRITY OK, COVERAGE NOT ESTABLISHED: all 3 events verified, … This is not a tampering verdict.
 ```
 
-and exits `4`. Either the pack was built before that anchor, or records were
-removed from its end, or the anchor belongs to another gateway's chain of
-the same name; nothing in the pack can say which. Ask for a pack that runs
+and exits `4`. The pack may have been built before that anchor, records may
+have been removed from its end, or the anchor may belong to another gateway's
+chain of the same name; nothing in the pack says which. Ask for a pack that runs
 through the anchored sequence. The manifest's claim is unsigned, so the
 verifier also refuses a local-chain pack whose claim was edited to a window
 (exit `1`). If you know how far the chain had reached from another source,
 for example the head the gateway reported to its control plane, pass
-`--require-through <seq>`: a pack whose manifest `to_sequence` is before it
-exits `4`, whatever the manifest claims. (The closing line then still
-mentions a verified anchor; the `COVERAGE NOT ESTABLISHED through seq=…`
-line above it names the actual cause. SPEC §6.7.)
+`--require-through <seq>`: a pack whose records are not
+verified up to it exits `4`, whatever the manifest claims, unless `1` or `2`
+outranks it. Release 0.32.0 compares it with the
+range the manifest states, so it passes a pack whose last records were taken out
+of it and of its manifest, when the range was kept (SPEC §6.7).
 
 The output of a clean local-chain pack carries these lines:
 
@@ -491,6 +492,14 @@ python3 verify-pack.py --records ./records --manifest manifest.json --allow-unsi
   reported or a timestamp authority saw.
 - A pack that ends before a witnessed head is coverage not established (exit
   `4`), whatever its manifest claims. Ask for a pack that runs through it.
+- A pack that starts after every witnessed head is coverage not established
+  too: it holds no record to compare a head with. It fails (`1`) when a head
+  that counts is at the last sequence of a retired span and the retirement
+  receipt sealed another hash there.
+- When the check of the pack's records ends at cannot evaluate, for example
+  because no key checked a retirement receipt, the witness file is not judged,
+  and a `NOTICE` says so. An ordinary record signature that no key checks does
+  not stop the comparison.
 - The pack must be labelled with the file's gateway; a file of another
   gateway is cannot evaluate (exit `2`).
 
@@ -718,9 +727,11 @@ A number with neither a record nor a marker fails (exit `1`). When the gateway
 lost count over an interval, the line says the number is `UNKNOWN`, and never
 gives zero for it ([SPEC.md](SPEC.md) §13.7).
 
-A pass says the package is complete as presented and signed. A system package
-writes no receipt; verify a chain pack on its own for one. The format and
-every rule are in [SPEC.md](SPEC.md) §13.
+A pass says the package is complete as presented and signed. When the manifest
+of a chain pack carries no signature and you passed `--allow-unsigned`, it leaves out "signed" and
+says that authenticity is not established. `--receipt`,
+`--witness` and `--require-through` are refused with a system package (exit
+`2`); verify a chain pack under `scopes/` on its own with them. The format and every rule are in [SPEC.md](SPEC.md) §13.
 
 ## Monthly evidence packages
 
@@ -762,6 +773,20 @@ the same exit-code precedence.
   index against the receipts, and, on a manifest 1.3 or later pack that
   carries one, the control-plane chain from its genesis, with each receipt's
   anchor checked against it ([SPEC.md](SPEC.md) §4.3, §6.3, §6.4).
+- **The range the manifest states** (no flag). The verifier compares it with the
+  records in the pack. A pack that stops before the range ends, or whose manifest
+  lists no records, is `4`, or `1` or `2` when another check gives that. A record
+  outside the range fails (`1`) ([SPEC.md](SPEC.md) §6.7).
+- **The chain's closing entry** (no flag). A closing entry states how many
+  records were sealed in a chain. A pack that ships one as `chain-finalized.json` is
+  compared with it. When the verifier looked for the pack's records, an entry it can read, of the
+  pack's chain, that counts records after the last one gives `RECORDS MISSING`, with their
+  number and sequences, and the exit code is `4`, or `1` or `2` when another check gives that. An entry that does not count
+  the pack's last records has the same exit code. An entry of another chain
+  fails (`1`), and so does one that counts up to the pack's last record and names
+  another hash for it, when that record verified. No signature covers the entry.
+  For a
+  pack without one, this check prints nothing ([SPEC.md](SPEC.md) §6.14).
 - **Evidence class and content-stripped packs** (no flag). A 1.4 manifest's
   `evidence_class` is printed on every verdict line; a content-stripped pack
   (manifest 1.5, or 2.0 of a v2 chain) is verified from its sealed digests,
@@ -848,8 +873,8 @@ the same exit-code precedence.
   (see "Chain-head anchors") and for the anchors of a run registry (see "AI
   system packages").
 - `--require-through SEQ`: the sequence you expect the pack to reach, from a
-  source other than the pack; a pack whose manifest `to_sequence` is before
-  it exits `4` (see "Local-chain evidence").
+  source other than the pack; a pack whose records are not verified up to it
+  exits `4`, unless `1` or `2` outranks it (see "Local-chain evidence").
 - `--export-records DIR`: write every record read, including control-plane
   records and anchors, as per-record files for a reviewer without bucket
   access.
@@ -864,10 +889,23 @@ A pass proves that, for every record in the window:
   last anchor are only shown to be consistent with each other (see
   "Local-chain evidence"); and
 - the records form one unbroken sequence from the genesis value, with no
-  insertion, deletion or reordering.
+  insertion, deletion or reordering. When a `NOTICE` line says that the pack
+  starts inside its chain, the sequence starts at the pack's first record, and
+  the link of that record to the one before it was not checked. When a
+  `RETIRED` line names a range, the pack does not hold those records: a sealed
+  receipt in it accounts for them ([SPEC.md](SPEC.md) §6.11).
 
 It does **not** prove:
 
+- for an unsigned pack, that no record was removed. Three packs can pass: one
+  whose last records were taken out and whose range was lowered, one whose
+  records were numbered and sealed again after some were taken out, and one that
+  was cut at the front and labelled a window. Record signatures do not show the
+  first: the records that are left keep theirs. The first two do not pass
+  when a head that counts (`--witness`), witnessed before the change, is at the
+  first record taken out, or later. A hash-only stub at that head can still pass, because the
+  verifier compares the hash the stub states. For the third, a `NOTICE` says
+  that the pack starts inside its chain ([SPEC.md](SPEC.md) §2, §6.7).
 - that the window is complete, meaning that every AI interaction that
   happened was routed through the proxy and recorded. Completeness is a
   deployment property (routing enforcement), not a chain property. The
@@ -918,8 +956,8 @@ the pack features it checks in
 `provenance-verifications-v1`, `judgment-verdicts-v4`,
 `retention-retirement-v1`, `judgment-verdicts-v5`, `pack-source-v1`,
 `restored-backup-evidence-v1`, `retention-policy-v1`, `evidence-format-v2`,
-`system-package-v1`, `evidence-package-v1`, `evidence-answers-v1` and
-`content-stripped-v2`.
+`system-package-v1`, `evidence-package-v1`, `evidence-answers-v1`,
+`content-stripped-v2` and `chain-finalization-v1`.
 A record of an unknown
 version or kind fails verification rather than being skipped; a manifest of
 an unknown version, storage layout, evidence class or content claim is

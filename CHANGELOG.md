@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.33.0 (2026-12-28)
+
+- `verify-pack.py` from meilynx-proxy `main` (`11328aba`), byte-identical.
+- **How far a pack reaches is now read from the records in it.** 0.32.0 takes the pack's
+  end from the manifest for `--require-through`, and passes packs that have records missing. The verdict of
+  these packs changes. "Pass" is exit 0 with `--allow-unsigned`, and exit 3
+  without it. If you accepted a pack like these with an earlier release, check it
+  again.
+
+  | An unsigned pack | 0.32.0 | 0.33.0 |
+  |---|---|---|
+  | with records taken out of the middle, and the next record linked to the one before the gap (SPEC §2) | pass | 1 |
+  | with a record that states another `sequence_number` than its manifest entry (SPEC §2) | pass | 1 |
+  | whose manifest lists a sequence twice, at a hash-only stub that links to itself (SPEC §2) | pass | 1 |
+  | whose manifest entry states another `stored_event_hash` than its record (SPEC §6) | pass | 1 |
+  | with a hash-only stub whose `event_hash` is not a hash (SPEC §6.6) | pass | 1 |
+  | with a record outside the range its manifest states (SPEC §6.7) | pass | 1 |
+  | whose last record is before the end of the range its manifest states (SPEC §6.7) | pass | 4 |
+  | whose manifest lists no records, names no retirement receipt and has a range this verifier can read, or none (SPEC §6.7) | 1, a Python error | 4 |
+  | with a 1.0 manifest that states a range which is not two sequence numbers (SPEC §6.7) | pass | 2 |
+  | that is one window and starts inside its chain, with no `retirements` ledger, or an empty one in a 2.0 manifest (SPEC §6.7) | 1 | pass, with a `NOTICE` |
+  | with a closing entry of its chain whose count ends after the pack's last record, or before it (SPEC §6.14) | pass | 4 |
+  | with the closing entry of another chain, or one that ends at the pack's last record, which verified, and names another hash for it (SPEC §6.14) | pass | 1 |
+  | with a closing entry this verifier cannot read (SPEC §6.14) | pass | 2 |
+  | checked with `--require-through`, whose last record is before that sequence and whose range is not (SPEC §6.7) | pass | 4 |
+  | checked with `--witness`, whose manifest states no range (SPEC §6.9) | 2 | compared with the witness file |
+  | whose manifest has no `prefix` and no `anchoring` section, checked with `--witness` (SPEC §6.1) | 2 | compared with the witness file |
+  | whose manifest has no `prefix` and has an `anchoring` section (SPEC §6.1) | 1 | read as the chain at `audit/` |
+  | whose manifest is there and cannot be opened, checked without `--records` | 2 | 1 |
+  | checked with an empty `--witness` value | checked without a witness file | 2 |
+  | with a signed head of the pack's own chain, checked under a key you pass, that names another hash than the hash-only stub at its sequence, or that a key signed there which the records held in full show was replaced and did not come back (SPEC §12) | pass | 1 |
+  | given as one records file that holds two copies, with different content, of a sequence the manifest lists, the last of them sound (SPEC §1) | pass | 1 |
+  | given as one records file, with a signed head beside it on which the same pack, given as a directory, fails or stops (SPEC §12) | pass | 1 or 4 |
+  | given as one records file, a JSON object that names its list `records` twice, the last one sound (SPEC §1) | pass | 1 |
+  | with a signed head that is a directory, or a link to nothing (SPEC §12) | pass | 1 |
+  | of hash-only stubs alone that claims its chain up to the head, with a verified signed head of that chain after its last record (SPEC §12) | pass | 4 |
+  | at the prefix `audit/`, of records that name another chain, with a verified signed head that names `legacy-flat` (SPEC §12) | not judged | judged as the pack's own |
+
+- **An unsigned pack that was cut at the front and labelled a window can now
+  pass.** 0.32.0 fails it (exit 1). The verifier cannot tell it from a pack that
+  was made as a window. It prints a `NOTICE` that the pack starts inside its chain
+  and that the link of its first record was not checked. The `CLAIM` line gives
+  the range (SPEC §6.7). A `local-chain-not-write-once` pack that claims a window
+  still fails.
+- **What the verifier does not find in an unsigned pack.** Someone can take out the last
+  records and lower the range the manifest states. That changes no signature of
+  the records that are left. Someone who can rewrite the chain can take records
+  out of the middle, number the rest again and seal them. Both packs can pass. They do
+  not when a head that counts (`--witness`), witnessed before the change, is at the
+  first record taken out, or later. A hash-only stub at that head can still pass, because the verifier
+  compares the hash the stub states (SPEC §2).
+- **Exit 4 for a pack that stops before its range ends is not a tampering
+  verdict.** The pack may have been asked for more than the chain held, or its last
+  records may have been removed; nothing in the pack says why. Ask for one whose range ends
+  at the chain's last record.
+- **The closing entry of a chain** states how many records were sealed in the chain. The
+  verifier reads it from `chain-finalized.json`, beside the manifest, when the
+  pack has one. No signature covers that file.
+- **A last record that is in the pack and could not be checked is not called
+  missing.** When the run gets to the closing entry, and the entry can be read, is of the pack's chain and ends at that record,
+  its line says `CANNOT EVALUATE chain end`.
+- **The receipt.** Its sequences and its `head_event_hash` are of the records the
+  verifier read at the sequences the manifest lists. Its `coverage` is `established` only when the run exits 0 or 3. A hash-only stub that passes its checks counts for it.
+- **A system package refuses `--require-through` and `--witness`** (exit 2). It
+  did not apply them before. 0.32.0 refused `--receipt <file>`. Check each chain pack under
+  `scopes/` on its own with them (SPEC §13.3).
+- **A system package with an unsigned chain pack** is no longer called signed when
+  you pass `--allow-unsigned`. The exit code is still 0 (SPEC §13.5).
+- One new capability, `chain-finalization-v1`.
+- `--self-test`: 479 assertions pass (369 in 0.32.0).
+- The witness receipt example bumped to 0.33.0.
+
 ## 0.32.0 (2026-12-26)
 
 - `verify-pack.py` from meilynx-proxy `main` (`3966003a`), byte-identical.

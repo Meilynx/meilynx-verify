@@ -371,10 +371,13 @@ Exit codes (the same in --bucket and --records mode; when several apply,
        the whole chain up to its head (manifest `claim`), and a verified
        chain-head anchor, or a chain head the gateway signed, shows the
        chain reached a later sequence N. The pack
-       was built before that head, or records after its last one were
-       removed; nothing in it can say which. Never a pass, and never a
+       may have been built before that head, or records after its last one
+       may have been removed; nothing in it says why. Never a pass, and never a
        tampering verdict: get a pack that runs through N. --allow-unsigned
-       does not turn it into 0. A system package also exits 4 when the
+       does not turn it into 0. A pack that ships a closing entry for its
+       chain (chain-finalized.json) and ends before the last record that entry
+       counts also exits 4: the verifier says how many the pack does not hold.
+       No signature covers that entry. A system package also exits 4 when the
        control plane recorded that it could not establish which runs held
        one of the system's keys for part of the period, or when a run holds
        no proof of a key at an anchored or final root inside that key's
@@ -408,6 +411,7 @@ import datetime
 import hashlib
 import io
 import json
+import os
 import re
 import struct
 import sys
@@ -692,6 +696,9 @@ EVIDENCE_MODE_INDEX_FIELDS = ("sequence", "mode", "source")
 # answers, and the markers that stand for the ones with no record. A number
 # with neither a record nor a marker fails; marked answers are counted as not
 # recorded on every verdict line.
+# `chain-finalization-v1`: the chain's closing entry beside the manifest
+# (CHAIN_FINALIZED_FILE). A pack that ends before the last record the entry
+# counts does not hold them all: exit 4, with how many.
 VERIFIER_CAPABILITIES = frozenset(
     {"chain-anchors-v1", "segmented-records-v1", "decision-receipts-v1", "evaluation-trace-v1",
      "data-reach-evidence-v1", "control-plane-chain-v1", "ocsf-export-v1", "customer-scope-v1",
@@ -702,7 +709,7 @@ VERIFIER_CAPABILITIES = frozenset(
      "verification-receipt-v1", "context-provenance-v1", "provenance-verifications-v1",
      "judgment-verdicts-v4", "retention-retirement-v1", "judgment-verdicts-v5", "pack-source-v1",
      "restored-backup-evidence-v1", "retention-policy-v1", "evidence-format-v2", "system-package-v1",
-     "evidence-package-v1", "evidence-answers-v1", "content-stripped-v2"}
+     "evidence-package-v1", "evidence-answers-v1", "content-stripped-v2", "chain-finalization-v1"}
 )
 # The stripped profile of an Exchange pack (manifest 1.5, or 2.0 of a v2
 # chain). Mirror of
@@ -2925,12 +2932,19 @@ def receipt_evidence_findings(receipt_seq, receipt, pack_chain, pack_records, wi
         event_hash = entry.get('event_hash')
         relation = evidence_chain_relation(chain, pack_chain)
         held = pack_records.get(seq) if type(seq) is int else None
-        if relation == 'same' and held is None and seq in window_seqs:
+        failed_here = held is None and type(seq) is int and seq in window_seqs
+        if relation == 'same' and failed_here:
             # The cited record is in this pack's window but could not be read;
             # the walk has already failed it.
             warnings.append(
                 f"WARN seq={receipt_seq}: decision receipt {rid} evidence[{i}] (sequence={seq}) "
                 f"was not checked, because that record failed above."
+            )
+            continue
+        if relation == 'unnamed' and failed_here:
+            warnings.append(
+                f"WARN seq={receipt_seq}: decision receipt {rid} evidence[{i}] (sequence={seq}) "
+                f"was not checked: it names no chain, and sequence {seq} of this pack failed above."
             )
             continue
         in_pack = held is not None and (relation == 'same' or (relation == 'unnamed' and held[1] == event_hash))
@@ -3265,6 +3279,18 @@ def control_plane_manifest_problem(manifest):
     return None
 
 
+def stated_hash_problem(entry, record_hash):
+    """Why a manifest entry's stored_event_hash is not its record's event_hash,
+    or None. An entry without one, or with the empty string a generator writes
+    for a record it could not read, states no hash; any other value, null
+    included, must be the record's."""
+    stated = entry.get('stored_event_hash', '')
+    if stated == '' or stated == record_hash:
+        return None
+    return (f"the manifest's stored_event_hash {str(stated)[:16]}... is not the record's event_hash "
+            f"{str(record_hash)[:16]}...")
+
+
 def verify_control_plane_chain(fetch, manifest, report=print, records_out=None):
     """Walk the manifest's control_plane entries from genesis: fetch each
     record, recompute its hash, check it against the stored event_hash and the
@@ -3282,7 +3308,8 @@ def verify_control_plane_chain(fetch, manifest, report=print, records_out=None):
         return True, {}
     entries = section['events']
     if not entries:
-        report("CONTROL-PLANE: the control-plane chain holds no records.")
+        report("CONTROL-PLANE: this pack lists no control-plane records, so none was checked. The chain may have "
+               "had none when the pack was built, or they may have been removed; nothing in the pack says which.")
         return True, {}
 
     passed = True
@@ -3298,6 +3325,8 @@ def verify_control_plane_chain(fetch, manifest, report=print, records_out=None):
         except Exception as exc:  # Propagate loud — the record fails, the walk goes on
             report(f"FAIL control-plane seq={seq}: record unreadable: {exc}")
             passed = False
+            if isinstance(entry.get('event_id'), str) and entry['event_id']:
+                records.setdefault(entry['event_id'], (seq, '', None))
             continue
         stored_hash = record.get('event_hash') if isinstance(record.get('event_hash'), str) else ''
         stored_prev = record.get('previous_hash') if isinstance(record.get('previous_hash'), str) else ''
@@ -3323,6 +3352,9 @@ def verify_control_plane_chain(fetch, manifest, report=print, records_out=None):
         if manifest_recomputed and recomputed != manifest_recomputed:
             problems.append(f"hash recomputation disagrees with manifest. "
                             f"Our: {recomputed[:16]}... Manifest: {str(manifest_recomputed)[:16]}...")
+        stated_problem = stated_hash_problem(entry, stored_hash)
+        if stated_problem:
+            problems.append(stated_problem)
         if entry.get('event_id') and entry.get('event_id') != event_id:
             problems.append(f"manifest names event_id {entry.get('event_id')!r}, the record {event_id!r}")
         if link_targets and stored_prev not in link_targets:
@@ -3348,7 +3380,7 @@ def verify_control_plane_chain(fetch, manifest, report=print, records_out=None):
     return passed, records
 
 
-def receipt_anchor_findings(receipts, control_plane_records):
+def receipt_anchor_findings(receipts, control_plane_records, not_verified_out=None):
     """Each decision receipt's cp_anchor_event_id
     and cp_anchor_event_hash against the pack's control-plane chain. A receipt
     whose anchor id names a verified control-plane record must carry that
@@ -3356,8 +3388,10 @@ def receipt_anchor_findings(receipts, control_plane_records):
     one naming a record that failed above is not checked (WARN); one naming no
     record in the pack is WARN receipt_anchor_outside_pack (a receipt anchored
     to the control plane's Postgres chain, or an event after the pack's last).
-    `receipts` maps each receipt record's sequence to its payload. Returns
-    (failures, warnings, lines)."""
+    `receipts` maps each receipt record's sequence to its payload.
+    `not_verified_out` collects the sequences whose anchor failed, or named a
+    record that failed. Returns (failures, warnings, lines)."""
+    not_verified = set() if not_verified_out is None else not_verified_out
     failures, warnings, lines = [], [], []
     for seq, receipt in sorted(receipts.items()):
         rid = receipt.get('receipt_id', '?')
@@ -3370,12 +3404,21 @@ def receipt_anchor_findings(receipts, control_plane_records):
                 f"no record in this pack's control-plane chain has that event id.")
             continue
         cp_seq, cp_hash, cp_ok = held
+        if cp_ok is None:
+            not_verified.add(seq)
+            warnings.append(
+                f"WARN seq={seq}: decision receipt {rid} cites cp_anchor_event_id={anchor_id}, which the manifest "
+                f"lists at control-plane seq={cp_seq}; the record there could not be read (see above), so the anchor "
+                f"was not checked.")
+            continue
         if not cp_ok:
+            not_verified.add(seq)
             warnings.append(
                 f"WARN seq={seq}: decision receipt {rid} cites control-plane seq={cp_seq}, which failed "
                 f"above, so its anchor was not checked.")
             continue
         if anchor_hash != cp_hash:
+            not_verified.add(seq)
             failures.append(
                 f"decision receipt {rid}: cp_anchor_event_hash {str(anchor_hash)[:16]}... is not the "
                 f"event_hash {cp_hash[:16]}... of control-plane seq={cp_seq} ({anchor_id})")
@@ -3384,14 +3427,17 @@ def receipt_anchor_findings(receipts, control_plane_records):
     return failures, warnings, lines
 
 
-def verify_control_plane_section(manifest, receipts, fetch, report=print, records_out=None):
+def verify_control_plane_section(manifest, receipts, fetch, report=print, records_out=None, not_verified_out=None):
     """The control-plane chain a 1.3 manifest carries, then each decision
     receipt's anchor against it. True when both pass. `records_out` as in
-    verify_control_plane_chain."""
+    verify_control_plane_chain, `not_verified_out` as in receipt_anchor_findings."""
     passed, records = verify_control_plane_chain(fetch, manifest, report, records_out)
     if manifest.get('control_plane') is None or control_plane_manifest_problem(manifest):
+        if not passed and not_verified_out is not None:
+            # No anchor was compared with this section.
+            not_verified_out.update(seq for seq, r in receipts.items() if r.get('cp_anchor_event_id'))
         return passed
-    failures, warnings, lines = receipt_anchor_findings(receipts, records)
+    failures, warnings, lines = receipt_anchor_findings(receipts, records, not_verified_out)
     for line in warnings:
         report(line)
     for problem in failures:
@@ -10179,7 +10225,7 @@ def local_fetcher(records_path, report=print):
     path = Path(records_path)
     if path.is_dir():
         objects = ChainRecords(
-            lambda lo, hi: sorted(p.name for p in path.iterdir() if p.is_file()),
+            lambda lo, hi: sorted(p.name for p in path.iterdir() if os.path.isfile(p)),
             lambda name: (path / name).read_bytes(),
             report,
         )
@@ -10191,30 +10237,102 @@ def local_fetcher(records_path, report=print):
                 return objects(seq)
             except RecordNotFound:
                 candidate = path / f"{seq:020d}.json"
-                if candidate.exists():
-                    return candidate.read_bytes()
-                raise RecordNotFound(f"no record file for seq={seq} under {path}")
+                # A name the directory lists is read, so that what stops the read
+                # is named (also a link that cannot be followed); one it does
+                # not list is not there. A link to nothing or a directory holds
+                # no record, nor does a chain object that is not a file; the
+                # other names of the sequence are still read.
+                listed = sorted(os.listdir(path))
+                named = [candidate] if candidate.name in listed else []
+                for name in listed:
+                    bounds = _RECORD_OBJECT_NAME.fullmatch(name) or _SEGMENT_OBJECT_NAME.fullmatch(name)
+                    if (bounds and name.isascii() and int(bounds[1]) <= seq <= int(bounds[bounds.lastindex])
+                            and not os.path.isfile(path / name)):
+                        named.append(path / name)
+                absent = RecordNotFound(f"no record file for seq={seq} under {path}")
+                for each in named:
+                    try:
+                        os.stat(each)
+                        if os.path.isdir(each) or each is not candidate:
+                            raise RecordNotFound(f"{each} is not a file")
+                        return each.read_bytes()
+                    except (FileNotFoundError, NotADirectoryError) as exc:
+                        absent = RecordNotFound(str(exc))
+                raise absent
 
         return fetch
 
     if not path.exists():
         raise FileNotFoundError(f"records path not found: {path}")
 
-    text = path.read_text(encoding='utf-8')
+    text = path.read_bytes().decode('utf-8')
     if path.suffix.lower() == '.jsonl':
-        records = [json.loads(line) for line in text.splitlines() if line.strip()]
+        # A line ends at a line feed: JSON may hold any other separator. A file
+        # whose lines end at a carriage return alone is read too.
+        def one_value(line):
+            try:
+                json.loads(line)
+            except ValueError:
+                return False
+            return True
+
+        texts = [t for line in text.split('\n')
+                 for t in ([line] if '\r' not in line.strip() or one_value(line) else line.split('\r')) if t.strip()]
     else:
-        loaded = json.loads(text)
-        records = loaded if isinstance(loaded, list) else loaded.get('records', [])
-    by_seq = {}
-    for rec in records:
+        texts = [text]
+
+    def read(of_object, **options):
+        if path.suffix.lower() == '.jsonl':
+            return [json.loads(t, object_pairs_hook=of_object, **options) for t in texts]
+        outer = []
+
+        def hook(pairs):
+            # The outermost object is the last one read.
+            outer[:] = pairs
+            return of_object(pairs)
+
+        whole = json.loads(text, object_pairs_hook=hook, **options)
+        if isinstance(whole, list):
+            return whole
+        lists = [value for name, value in outer if name == 'records']
+        if len(lists) > 1:
+            raise ValueError(f'{path.name} holds more than one member "records"')
+        return lists[0] if lists else []
+
+    records = read(dict)
+    # A sequence held twice with different content fails when it is read.
+    by_seq, copies = {}, {}
+    for n, rec in enumerate(records):
         if 'sequence_number' not in rec:
             raise ValueError("every record in a JSON/JSONL records file needs a sequence_number")
-        by_seq[int(rec['sequence_number'])] = json.dumps(rec).encode('utf-8')
+        # A fraction is the sequence of no record. `4.0` is that of record 4,
+        # which the walk fails, and a copy of a record that says `4`.
+        if isinstance(rec['sequence_number'], float) and rec['sequence_number'] % 1:
+            continue
+        seq = int(rec['sequence_number'])
+        by_seq[seq] = json.dumps(rec).encode('utf-8')
+        copies.setdefault(seq, []).append(n)
+    differ = set()
+    if len(by_seq) < sum(map(len, copies.values())):
+        # The order of an object's members is not a difference; a number
+        # written with other digits is, and so is a member given twice.
+        # JSON itself yields no tuple. An object is compared by a digest, so
+        # one nested as deep as JSON is read compares too.
+        def token(text):
+            return (text,)
+
+        def digest(pairs):
+            ordered = ascii(sorted(pairs, key=lambda pair: pair[0]))
+            return 'object', hashlib.sha256(ordered.encode('ascii')).hexdigest()
+
+        exact = read(digest, parse_int=token, parse_float=token, parse_constant=token)
+        differ = {seq for seq, held in copies.items() if any(exact[n] != exact[held[0]] for n in held[1:])}
 
     def fetch(seq):
         if seq not in by_seq:
             raise FileNotFoundError(f"no record for seq={seq} in {path}")
+        if seq in differ:
+            raise ValueError(f"{path.name} holds two records of this sequence that differ")
         return by_seq[seq]
 
     return fetch
@@ -10316,20 +10434,21 @@ STUB_EVENT_ID = object()
 
 def stub_problems(stub, seq, entry, require_manifest_hash=False, v2_chain=False):
     """What is wrong with a hash-only stub at `seq` against its
-    manifest entry: members other than STUB_FIELDS, a missing hash, another
-    sequence, a record format that is not its chain's, or an event_hash that
-    is not the one the manifest signs."""
+    manifest entry: members other than STUB_FIELDS, a hash that is not 64
+    lowercase hex characters, another sequence, a record format that is not
+    its chain's, or an event_hash that is not the one the manifest signs."""
     if not isinstance(stub, dict):
         return ["a hash-only stub is a JSON object"]
     problems = []
     extra = sorted(set(stub) - set(STUB_FIELDS))
     if extra:
         problems.append(f"it carries more than its coordinates ({', '.join(extra)})")
-    missing = [k for k in ('sequence_number', 'event_hash', 'previous_hash') if not isinstance(stub.get(k), (str, int))
-               or isinstance(stub.get(k), bool)]
-    if missing:
-        problems.append(f"it has no {', '.join(missing)}")
-    if stub.get('sequence_number') != seq:
+    not_hashes = [k for k in ('event_hash', 'previous_hash')
+                  if not isinstance(stub.get(k), str) or not _EVENT_HASH_RE.fullmatch(stub[k])]
+    if not_hashes:
+        problems.append(f"its {' and '.join(not_hashes)} {'are' if len(not_hashes) > 1 else 'is'} not 64 lowercase hex "
+                        "characters")
+    if not _is_count(stub.get('sequence_number')) or stub['sequence_number'] != seq:
         problems.append(f"it says sequence_number {stub.get('sequence_number')!r}")
     if is_record_v2(stub) != v2_chain:
         problems.append(f"it names record format {stub.get('schema_version') or 'v1'!r}, and its chain holds "
@@ -10340,7 +10459,7 @@ def stub_problems(stub, seq, entry, require_manifest_hash=False, v2_chain=False)
         problems.append("its manifest entry has no recomputed_event_hash, so the manifest signature does not cover it")
     for key in ('recomputed_event_hash', 'stored_event_hash'):
         held = entry.get(key, '')
-        if held and stub_hash != held:
+        if held != '' and stub_hash != held:
             problems.append(f"event_hash {str(stub_hash)[:16]}... is not the manifest's {key} {str(held)[:16]}...")
     return problems
 
@@ -10726,6 +10845,8 @@ class RecordSignatureWalk:
         self.pinned = {chain_key_fingerprint(k): k for k in pinned}
         self.pinned_label = pinned_label
         self.reader_pins = set(self.pinned) if reader_keys is None else {chain_key_fingerprint(k) for k in reader_keys}
+        # The chains the records read name, also those of a record that failed.
+        self.chains = set()
         self.active = None
         self.unsigned_prefix = []
         self.signed = 0
@@ -10756,6 +10877,8 @@ class RecordSignatureWalk:
         self.before_first_key = []
         # Whether a pinned key signed a record before any boundary.
         self.pinned_signed = False
+        # The records whose signature finish() fails, once the walk is over.
+        self.failed = []
 
     def _credit(self, seq, chain_id, key, pending):
         fp = chain_key_fingerprint(key)
@@ -10786,11 +10909,13 @@ class RecordSignatureWalk:
         fp = chain_key_fingerprint(key)
         for seq, chain_id, event_hash, sig, expected in self.deferred:
             if expected is not None and expected != fp:
+                self.failed.append(seq)
                 problems.append(f'evidence_key_rekeyed at seq={seq} names the new key {expected}, but '
                                 f'chain_signing_started at seq={boundary_seq} announces {fp}')
             elif ed25519_verify(key, record_sig_message(chain_id, seq, event_hash), bytes.fromhex(sig)):
                 self._credit(seq, chain_id, key, False)
             else:
+                self.failed.append(seq)
                 problems.append(f'record_sig of seq={seq}, sealed after the evidence key was lost, does not verify '
                                 f'under the key chain_signing_started announces at seq={boundary_seq} ({fp})')
         self.deferred = []
@@ -10967,6 +11092,7 @@ class RecordSignatureWalk:
         """(problems, lines): the walk-level check and the summary lines."""
         problems, lines = [], []
         if self.before_first_key:
+            self.failed += [seq for seq, *_ in self.before_first_key]
             problems.append(f'record_sig of {_seq_range([seq for seq, *_ in self.before_first_key])} verifies under '
                             f"no pinned key ({', '.join(sorted(self.pinned))}), and no record after it announces "
                             f"another key")
@@ -10980,6 +11106,7 @@ class RecordSignatureWalk:
             if key is not None:
                 self._credit(seq, chain_id, key, False)
             elif self.pinned:
+                self.failed.append(seq)
                 problems.append(f'record_sig of seq={seq}, sealed after the evidence key was lost, verifies under no '
                                 f'pinned key, and no chain_signing_started after it announces its key')
             else:
@@ -10996,10 +11123,12 @@ class RecordSignatureWalk:
         judged = [(seq, fp) for seq, fp in checked if fp not in held]
         newest_is_pinned = bool(judged) and max(judged)[1] in self.pinned
         if self.pinned and judged and not newest_is_pinned:
+            self.failed += [seq for seq, fp in judged if fp not in self.pinned]
             problems.append(
                 'the newest signed record does not verify under the pinned chain signing key '
                 f"({', '.join(sorted(self.pinned))}); the chain was re-signed under another key")
         if self.reader_pins and checked and not judged:
+            self.failed += [seq for seq, _ in checked]
             problems.append(
                 f"no record is signed by the pinned chain signing key ({', '.join(sorted(self.reader_pins))}): every "
                 f"signature is under a key the chain itself says was held back ({', '.join(sorted(held))})")
@@ -11048,11 +11177,15 @@ class RecordSignatureWalk:
         return problems, lines
 
 
+RETIREMENT_NOT_CARRIED = ("the pack does not carry the retention.retirement record its ledger names; every pack "
+                          "carries every retirement record of its chain")
+
+
 def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=False, holders=None,
                          receipts_out=None, records_out=None, stripped=frozenset(), cannot_evaluate_out=None,
                          stubs=None, chain_keys=(), signatures_out=None, chain_keys_label=None,
-                         retired_out=None, retention_policies=None, policy_keys=(), reader_keys=None,
-                         answers_out=None):
+                         retired_out=None, retirements_later=False, retention_policies=None, policy_keys=(), reader_keys=None,
+                         answers_out=None, verified_out=None, held_out=None, stored_out=None):
     """Walk each event in the manifest, fetch its record through `fetch(seq)`,
     recompute the hash and check the chain linkage. Source-agnostic: `fetch`
     is the only thing that differs between the GCS and the offline path, so
@@ -11104,13 +11237,35 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
     while that key was in force, and seals exactly what its ledger entry
     restates; otherwise the pack fails, and a receipt whose signature no key
     could check is appended to `cannot_evaluate_out` (exit 2). Any other gap
-    fails. `retired_out`, when given, receives the retired spans' summary.
+    fails, whatever the record after it links to, and so does one in a pack
+    with no ledger: a record's sequence is the one before it plus one, and the
+    first is 0 unless the pack is one window that starts there. `retired_out`,
+    when given, receives the retired spans' summary.
+
+    A manifest entry that states a stored_event_hash must state its record's
+    own event_hash (stated_hash_problem). Three outputs say how far the walk got
+    with each record the manifest lists, and none is ever read from the
+    manifest. `stored_out`, a set, receives every sequence whose record is in
+    the pack: all but those the store says it does not hold. `held_out`
+    receives sequence -> stated event_hash of every record and stub the walk
+    read: not of one that cannot be fetched, does not parse, is not an object
+    or states another sequence. `verified_out` receives sequence -> hash of
+    every one that passed every check made of its kind. A hash-only stub is in
+    it with the hash it states, which nothing recomputes. A record with
+    something this verifier could not evaluate, or a signature no key checked,
+    is not in it.
+
+    A manifest that lists no records leaves nothing to verify: the walk
+    passes, and the range check (range_status) never lets such a pack pass.
 
     In a v2 scope chain every answer the gateway numbered is accounted for
     once, by its record or by a marker (AnswerWalk); one with neither fails.
     Each marker is reported, and `answers_out`, when given, receives the
     counts, which the caller puts on the verdict."""
     stubs = stubs or {}
+    stored_out = set() if stored_out is None else stored_out
+    held_out = {} if held_out is None else held_out
+    verified_out = {} if verified_out is None else verified_out
     sig_walk = RecordSignatureWalk(chain_keys, chain_keys_label, reader_keys)
     hash_version = manifest.get('hash_version', '')
     if hash_version not in SUPPORTED_HASH_VERSIONS:
@@ -11157,6 +11312,15 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
     store = pack_store(manifest)
     retired_spans = []
     receipt_records = {}
+    # A pack of one window of the chain: its first record links to one the pack
+    # does not hold. Only a pack that claims a window starting there, and whose
+    # first record is at that sequence, is read so. A manifest 1.6 accounts for
+    # what comes before its first record in its ledger; a 2.0 ledger is there
+    # whether or not anything was retired, so an empty one accounts for nothing.
+    window_from = manifest.get('from_sequence')
+    no_ledger = ledger is None or (not ledger and manifest.get('schema_version') == MANIFEST_V2)
+    if not (no_ledger and _is_count(window_from) and window_from > 0 and claim_scope(manifest) == CLAIM_INTERVAL):
+        window_from = None
 
     def committed_hashes(entry, event_hash=''):
         return {
@@ -11167,17 +11331,34 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
     all_passed = True
     references_objects = manifest_references_objects(manifest)
     events_in_manifest = manifest.get('events', [])
-    if not events_in_manifest:
-        print("WARN: manifest.events is empty — nothing to verify.")
-        return True
 
     def report(line):
         if not quiet:
             print(line)
 
+    after_gap = False
     for problem in ledger_problems:
         report(f"FAIL retirements: {problem}")
         all_passed = False
+
+    if not events_in_manifest:
+        print("WARN: manifest.events is empty — nothing to verify.")
+        for e in ledger or ():
+            report(f"FAIL retirement seq={e['sequence']}: {RETIREMENT_NOT_CARRIED}")
+            all_passed = False
+        if signatures_out is not None:
+            signatures_out.update(state=sig_walk.state(), walk=sig_walk, unchecked_receipts=[], records_passed=all_passed)
+        if retention_policies is not None:
+            _, failures, unknown = judge_retention_policies(
+                retention_policies, policy_keys, manifest.get('project_id'), report)
+            for line in failures:
+                report(line)
+            for line in unknown:
+                report(f"CANNOT EVALUATE {line}")
+                if cannot_evaluate_out is not None:
+                    cannot_evaluate_out.append((None, line))
+            all_passed = all_passed and not failures and (not unknown or cannot_evaluate_out is not None)
+        return all_passed
 
     # What the decision-receipt checks after the walk read: each
     # record's (event_id, event_hash, event kind) by sequence, and each
@@ -11197,20 +11378,45 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
         # Until this record passes, the next one links against the hashes the
         # pack commits to for it.
         link_targets, link_seq = next_link, prev_seq
-        next_link, prev_seq = committed_hashes(entry), seq
-        # A gap before this record: retired only under the 1.6 ledger.
+        next_link = committed_hashes(entry)
+        if not _is_count(seq):
+            report(f"FAIL seq={seq!r}: a manifest entry's sequence is an unsigned integer")
+            all_passed = False
+            next_link = link_targets
+            continue
+        if link_seq is not None and seq == link_seq:
+            # The entries are walked in order, so a number listed again comes
+            # right after itself. One number is one record.
+            report(f"FAIL seq={seq}: the manifest lists this sequence more than once")
+            all_passed = False
+            next_link = link_targets
+            continue
+        prev_seq = seq
+        # A gap before this record: retired only under the ledger. The links
+        # alone do not show one, because whoever reseals the record after a gap
+        # can link it to the record before the gap.
         gap_lo = 0 if link_seq is None else link_seq + 1
-        if ledger is not None and isinstance(seq, int) and seq > gap_lo:
-            spans, link, problem = retired_gap(gap_lo, seq - 1, ledger, store, link_targets)
+        if link_seq is None and window_from is not None and seq > window_from:
+            gap_lo = window_from
+        opens_window = link_seq is None and window_from is not None and seq == window_from
+        # A record at a place the walk failed is not a verified record: anywhere
+        # after a gap nothing accounts for or the record that closed the chain.
+        misplaced = after_gap or closed_by is not None
+        if not opens_window and seq > gap_lo:
+            if ledger is None:
+                spans, link, problem = [], None, (f"{seq - gap_lo} record(s) missing, and the manifest has no "
+                                                  f"retirements ledger to account for them")
+            else:
+                spans, link, problem = retired_gap(gap_lo, seq - 1, ledger, store, link_targets)
             if problem:
                 report(f"FAIL seq={gap_lo}..{seq - 1}: {problem}")
-                all_passed = False
+                all_passed, misplaced, after_gap = False, True, True
             else:
                 retired_spans.append((gap_lo, seq - 1, spans))
                 revisions = ', '.join(str(r) for r in sorted({e['policy_revision'] for e in spans}))
                 report(f"RETIRED seq={gap_lo}..{seq - 1}: {seq - gap_lo} record(s) under {len(spans)} sealed "
                        f"retirement(s) (receipt {', '.join('seq=%d' % e['sequence'] for e in spans)}), policy "
-                       f"revision {revisions}; the receipts are checked after the walk")
+                       f"revision {revisions}, as the manifest's ledger says; the receipts are checked after the walk")
                 link_targets = {link}
 
         if closed_by is not None:
@@ -11222,7 +11428,12 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
         except Exception as exc:
             report(f"FAIL seq={seq}: record fetch error: {exc}")
             all_passed = False
+            # Only a store that says it has no such record leaves it out. On any
+            # other error the record is one that could not be read.
+            if not isinstance(exc, FileNotFoundError):
+                stored_out.add(seq)
             continue
+        stored_out.add(seq)
 
         try:
             event = json.loads(raw)
@@ -11231,18 +11442,42 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             all_passed = False
             continue
 
+        # A record that states another sequence is not the one this pack starts at.
+        if opens_window and not (isinstance(event, dict) and _is_count(event.get('sequence_number'))
+                                 and event['sequence_number'] == seq):
+            opens_window, link_targets = False, set()
+        if opens_window and event.get('previous_hash') == genesis:
+            # A window inside its chain starts at a record that links to another.
+            report(f"FAIL seq=0..{seq - 1}: {seq} record(s) missing: the pack starts at seq={seq}, and that record "
+                   f"links to the chain's genesis, as only seq=0 does")
+            all_passed, misplaced, after_gap = False, True, True
+        elif (opens_window and isinstance(event.get('previous_hash'), str)
+              and _EVENT_HASH_RE.fullmatch(event['previous_hash'])):
+            link_targets = {event['previous_hash']}
+            report(f"NOTICE seq={seq}: this pack starts here, inside its chain. This record links to seq={seq - 1} "
+                   f"with hash {event['previous_hash']}, which is not in this pack, so that link was not checked")
+
+        # A window whose first record links to something that is no hash.
+        links_to_none = opens_window and link_targets == {genesis}
+
         # A hash-only stub: linked through, never recomputed.
         if seq in stubs:
             reason, field = stubs[seq]
             record = event if isinstance(event, dict) else {}
+            unevaluated = False
             if stripped:
                 for problem in stripped_record_problems(record):
+                    unevaluated = True
                     report(f"CANNOT EVALUATE seq={seq}: {problem}")
                     if cannot_evaluate_out is not None:
                         cannot_evaluate_out.append((seq, problem))
             stub_hash = record.get('event_hash') if isinstance(record.get('event_hash'), str) else ''
             stub_prev = record.get('previous_hash') if isinstance(record.get('previous_hash'), str) else ''
-            pack_records[seq] = (STUB_EVENT_ID, stub_hash, None)
+            # As with a full record: one that is not an object, or that states
+            # another sequence, is not the record of this one.
+            if _is_count(record.get('sequence_number')) and record['sequence_number'] == seq:
+                pack_records[seq] = (STUB_EVENT_ID, stub_hash, None)
+                held_out[seq] = stub_hash
             next_link = committed_hashes(entry, stub_hash)
             if reason == 'unreadable_record':
                 report(f"FAIL seq={seq}: hash-only stub of a record that does not parse (the chain's own break); "
@@ -11251,7 +11486,8 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                 continue
             problems = stub_problems(event, seq, entry, require_manifest_hash, v2_chain is not None)
             if link_targets and stub_prev not in link_targets:
-                expected = ' or '.join(f"{h[:16]}..." for h in sorted(link_targets))
+                expected = 'a record hash' if links_to_none else ' or '.join(
+                    f"{h[:16]}..." for h in sorted(link_targets))
                 problems.append(f"chain break. previous_hash={stub_prev[:16]}... expected={expected}")
             if problems:
                 report(f"FAIL seq={seq}: hash-only stub ({field}): {'; '.join(problems)}")
@@ -11262,9 +11498,11 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                        f"seq={link_seq} was not checked, because that record failed and nothing in the pack "
                        f"attests its hash.")
             else:
-                report(f"STUB seq={seq} hash={stub_hash[:16]}... chain_ok: hash-only stub, {field} "
+                report(f"STUB seq={seq} hash={stub_hash[:16]}... {'not counted (see above)' if misplaced else 'chain_ok'}: hash-only stub, {field} "
                        f"({STUB_REASONS[reason]}); body withheld, hash not recomputed")
             next_link = {stub_hash}
+            if link_targets and not unevaluated and not misplaced:
+                verified_out[seq] = stub_hash
             continue
 
         stored_prev = event.get('previous_hash', '') if isinstance(event, dict) else ''
@@ -11274,6 +11512,14 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             report(f"FAIL seq={seq}: the record is not a JSON object")
             all_passed = False
             continue
+        # The hash covers the sequence the manifest gives the record, so the
+        # number the record itself states is compared here.
+        if not _is_count(event.get('sequence_number')) or event['sequence_number'] != seq:
+            report(f"FAIL seq={seq}: the record says sequence_number {event.get('sequence_number')!r}")
+            all_passed = False
+            continue
+        held_out[seq] = stored_hash
+        sig_walk.chains.add(record_chain_id(event))
         # The record format must be the chain's: a v2 chain holds only v2
         # records, each carrying the chain's own claims; a v1 chain holds none.
         format_problem = record_format_problem(event, v2_chain)
@@ -11325,9 +11571,13 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             records_out[seq] = view
         if isinstance(event.get('decision_receipt'), dict):
             receipts[seq] = event['decision_receipt']
+        # Set when part of the record is something this verifier cannot
+        # evaluate: such a record is never called verified.
+        unevaluated = False
         # A stripped pack's record carries nothing the profile removes.
         if stripped:
             for problem in stripped_record_problems(event):
+                unevaluated = True
                 report(f"CANNOT EVALUATE seq={seq}: {problem}")
                 if cannot_evaluate_out is not None:
                     cannot_evaluate_out.append((seq, problem))
@@ -11436,12 +11686,14 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             all_passed = False
             content_ok = False
         for problem in retirement_unknown:
+            unevaluated = True
             report(f"CANNOT EVALUATE seq={seq}: {problem}")
             if cannot_evaluate_out is not None:
                 cannot_evaluate_out.append((seq, problem))
         if isinstance(event.get('retention_retirement'), dict):
             receipt_records[seq] = {'payload': event['retention_retirement'], 'hash': recomputed, 'ok': False,
-                                    'mode': None, 'sealed_at': event.get('timestamp_utc') or ''}
+                                    'mode': None, 'sealed_at': event.get('timestamp_utc') or '',
+                                    'unevaluated': unevaluated}
         # The record signature, over the hash just recomputed. A record
         # whose hash or link failed already has its FAIL line.
         sig_ok = True
@@ -11462,14 +11714,17 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                     problem = (transition_head_problem(stated, v2_chain, seq, stored_prev)
                                or sig_ok and sig_walk.statement_problem(seq, stated['message'], stated['statement'],
                                                                         stated['signature']))
-                    closed_by = stated['id'] if stated['closes'] else None
+                    # One that does not hold closes nothing, nor does one after
+                    # a gap or in a chain that is closed.
+                    closes = stated['closes'] and sig_ok and not problem and not misplaced
+                    closed_by = stated['id'] if closes else closed_by
                 if problem:
                     report(f"FAIL seq={seq}: the transition it carries {problem}")
                     all_passed = False
                     content_ok = False
-                elif stated is not None:
+                elif stated is not None and sig_ok:
                     report(f"TRANSITION seq={seq}: {stated['kind']} {stated['id']}, under binding "
-                           f"{stated['authority']}{'; it ends the chain' if stated['closes'] else ''}")
+                           f"{stated['authority']}{'; it ends the chain' if closes else ''}")
             # The answer it is the record of, or the ones it marks as having none.
             if answers is not None:
                 if seq != answers_through + 1:
@@ -11505,6 +11760,11 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             )
             all_passed = False
             continue
+        stated_problem = stated_hash_problem(entry, stored_hash)
+        if stated_problem:
+            report(f"FAIL seq={seq}: {stated_problem}")
+            all_passed = False
+            continue
 
         if not link_checked:
             verified = f"hash={stored_hash[:16]}... verified, but its " if hash_ok else "its "
@@ -11513,23 +11773,26 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
                 f"that record failed and nothing in the pack attests its hash."
             )
         elif hash_ok and chain_ok:
-            report(f"PASS seq={seq} hash={stored_hash[:16]}... chain_ok")
+            report(f"PASS seq={seq} hash={stored_hash[:16]}... {'not counted (see above)' if misplaced else 'chain_ok'}")
         if not hash_ok:
             report(
                 f"FAIL seq={seq}: hash mismatch. "
-                f"stored={stored_hash[:16]}... recomputed={recomputed[:16]}..."
+                f"stored={str(stored_hash)[:16]}... recomputed={recomputed[:16]}..."
             )
         if not chain_ok:
-            expected = ' or '.join(f"{h[:16]}..." for h in sorted(link_targets))
+            expected = 'a record hash' if links_to_none else ' or '.join(
+                f"{h[:16]}..." for h in sorted(link_targets))
             report(
                 f"FAIL seq={seq}: chain break. "
-                f"previous_hash={stored_prev[:16]}... expected={expected}"
+                f"previous_hash={str(stored_prev)[:16]}... expected={expected}"
             )
         if not (hash_ok and chain_ok):
             all_passed = False
         elif content_ok:
             next_link = {stored_hash}
-            if seq in receipt_records and sig_ok:
+            if sig_ok and link_checked and not unevaluated and not misplaced:
+                verified_out[seq] = stored_hash
+            if seq in receipt_records and sig_ok and not misplaced:
                 receipt_records[seq]['ok'] = True
 
     if answers is not None:
@@ -11555,6 +11818,10 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
     for problem in sig_problems:
         report(f"FAIL signatures: {problem}")
         all_passed = False
+    # Which signatures no key checked, and which fail only now that every
+    # record was read, is known only now.
+    for seq in [*sig_walk.unchecked, *sig_walk.failed]:
+        verified_out.pop(seq, None)
 
     # The retirement receipts the ledger names, now that every signature
     # is known.
@@ -11564,6 +11831,7 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
         for seq in sorted(set(receipt_records) - named):
             report(f"FAIL seq={seq}: the retention.retirement record is not in the manifest's retirements ledger")
             all_passed = False
+            verified_out.pop(seq, None)
         unchecked = set()
         sound = []
         # No look-ahead. A gap is retired only under a receipt this walk
@@ -11571,20 +11839,24 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
         # gap inside it fails, and nothing past its last record is read. The
         # gateway's own walk refuses the same case ("outside the walked
         # range"), so both read it the stricter way.
-        pack_last = max(e['sequence'] for e in events_in_manifest
-                        if isinstance(e, dict) and isinstance(e.get('sequence'), int))
+        pack_last = max((e['sequence'] for e in events_in_manifest
+                        if isinstance(e, dict) and _is_count(e.get('sequence'))), default=-1)
         relied_on = {s['sequence']: (lo, hi) for lo, hi, spans in retired_spans for s in spans}
         for e in ledger:
             seq, rec = e['sequence'], receipt_records.get(e['sequence'])
             problem = None
             if rec is None and seq > pack_last and seq in relied_on:
                 lo, hi = relied_on[seq]
-                problem = (f"it covers the gap seq={lo}..{hi} this walk met, but it is after the pack's last record "
-                           f"seq={pack_last}; a gap is retired only under a receipt the same walk verifies, and this "
-                           f"verifier never reads past a pack's last record. Build the pack through seq={seq}")
+                problem = (f"it covers the gap seq={lo}..{hi} this walk met, but it is after the last sequence the "
+                           f"manifest lists, seq={pack_last}; a gap is retired only under a receipt the same walk "
+                           f"verifies, and this walk never reads past that sequence. Build the pack through seq={seq}")
+            elif rec is None and seq in stored_out and seq not in held_out:
+                problem = "the retention.retirement record its ledger names could not be read as that record (see above)"
+            elif rec is None and seq in held_out:
+                problem = ("the record the pack holds at that sequence was not verified as the retention.retirement "
+                           "record its ledger names")
             elif rec is None:
-                problem = ("the pack does not carry the retention.retirement record its ledger names; every pack "
-                           "carries every retirement record of its chain")
+                problem = RETIREMENT_NOT_CARRIED
             elif rec['hash'] != e['recomputed_event_hash']:
                 problem = "the ledger's recomputed_event_hash is not the retirement record's hash"
             elif any(rec['payload'].get(k) != e[k] for k in RETIREMENT_LEDGER_SEALED):
@@ -11608,23 +11880,29 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             if problem:
                 report(f"FAIL retirement seq={seq}: {problem}")
                 all_passed = False
+                verified_out.pop(seq, None)
             else:
                 sound.append((seq, rec['payload']))
     # The signed retention policy the reader supplied, then each sound
     # receipt against the revision it names.
     policy_states = {}
+    copies_failed = False
     if retention_policies is not None:
         revisions_in, failures, unknown = judge_retention_policies(
             retention_policies, policy_keys, manifest.get('project_id'), report)
+        copies_failed = bool(failures)
         for seq, payload in ([] if revisions_in is None or ledger is None else sound):
             state, problems = check_receipt_against_policy(
                 seq, payload, revisions_in, sealed_at=receipt_records[seq]['sealed_at'],
                 pack_chain=chain_for_prefix(manifest.get('prefix', 'audit/')))
             failures += problems
             policy_states[seq] = 'failed' if problems else state
+            if problems:
+                verified_out.pop(seq, None)
+                unchecked.discard(seq)
+                all_passed = False
         for line in failures:
             report(line)
-            all_passed = False
         for line in unknown:
             report(f"CANNOT EVALUATE {line}")
             if cannot_evaluate_out is not None:
@@ -11639,21 +11917,21 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
             by_receipt = [(e['first_sequence'], e['last_sequence'], e['sequence'], e['policy_revision'],
                            policy_states.get(e['sequence'], 'not_checked'))
                           for _, _, spans in retired_spans for e in spans]
-            states = {}
-            for *_, rev, state in by_receipt:
-                if states.get(rev) in (None, 'checked'):
-                    states[rev] = state
-            phrase = retired_policy_phrase(states)
-            report(f"RETIREMENTS: {total} record(s) retired under {receipts_used} sealed retirement(s), policy "
-                   f"revision {', '.join(map(str, revisions))}; "
-                   + ("the retention policy was not checked" if phrase == 'policy not checked' else phrase))
+            states = policy_state_by_revision(by_receipt)
+            unsound = {e['sequence'] for _, _, spans in retired_spans for e in spans} - {
+                s for s, _ in sound if s in verified_out}
+            found = dict(records=total, receipts=receipts_used, revisions=revisions,
+                         spans=[(lo, hi) for lo, hi, _ in retired_spans],
+                         unchecked=sorted(unchecked), sound=sorted(s for s, _ in sound),
+                         unsound=sorted(unsound), by_receipt=by_receipt, policy=states,
+                         unevaluated=sorted(s for s, _ in sound if receipt_records[s]['unevaluated']),
+                         last_event_hashes={payload['last_sequence']: payload['last_event_hash']
+                                            for _, payload in sound})
+            drop_after_failed_receipts(verified_out, found)
+            if retired_out is None or not retirements_later:
+                report(retirements_line(found))
             if retired_out is not None:
-                retired_out.update(records=total, receipts=receipts_used, revisions=revisions,
-                                   spans=[(lo, hi) for lo, hi, _ in retired_spans],
-                                   unchecked=sorted(unchecked), sound=sorted(s for s, _ in sound),
-                                   by_receipt=by_receipt, policy=states,
-                                   last_event_hashes={e['last_sequence']: e['last_event_hash']
-                                                      for _, _, spans in retired_spans for e in spans})
+                retired_out.update(found)
     if signatures_out is not None:
         signatures_out['state'] = sig_walk.state()
         signatures_out['walk'] = sig_walk
@@ -11661,7 +11939,7 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
 
     # Each receipt's evidence against the records in
     # this pack, then the manifest's receipt index against the receipts.
-    window_seqs = {e['sequence'] for e in events_in_manifest}
+    window_seqs = {e['sequence'] for e in events_in_manifest if _is_count(e['sequence'])}
     pack_chain = chain_for_prefix(manifest.get('prefix', 'audit/'))
     for seq, receipt in sorted(receipts.items()):
         failures, warnings = receipt_evidence_findings(seq, receipt, pack_chain, pack_records, window_seqs)
@@ -11670,6 +11948,7 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
         for problem in failures:
             report(f"FAIL seq={seq}: {problem}")
             all_passed = False
+            verified_out.pop(seq, None)
     failures, lines = receipt_index_findings(manifest, receipts, window_seqs, set(pack_records))
     for problem in failures:
         report(f"FAIL decision_receipts: {problem}")
@@ -11679,7 +11958,11 @@ def verify_manifest_with(fetch, manifest, quiet=False, require_manifest_hash=Fal
     if receipts_out is not None:
         receipts_out.update(receipts)
 
-    return all_passed
+    # Whether the records passed: a policy copy the reader supplied says nothing
+    # of them, and fails the pack.
+    if signatures_out is not None:
+        signatures_out['records_passed'] = all_passed
+    return all_passed and not copies_failed
 
 
 # ---------------------------------------------------------------------------
@@ -13903,20 +14186,20 @@ def _verify_one_anchor(seq, chain, source, record_fetch, roots_for, listed_token
         where = f"(seq={first}..{last}, receipt seq={receipt})"
         if standing == "unchecked":
             check.cannot_evaluate(
-                f"ERROR: anchor seq={seq}: {label}its record is retired {span_label} {where}, and no key checked "
+                f"ERROR: anchor seq={seq}: {label}its record is {span_label} {where}, and no key checked "
                 f"that receipt's record_sig; the anchor cannot be judged against it")
             return None
         if seq == last:
             if head["event_hash"] != sealed:
                 check.fail(
                     f"FAIL anchor seq={seq}: {label}the anchored head {head['event_hash'][:16]}… is the last record "
-                    f"of the span retired {span_label} (seq={first}..{last}), but the retirement receipt at "
+                    f"of the span {span_label} (seq={first}..{last}), but the retirement receipt at "
                     f"seq={receipt} sealed {sealed[:16]}… for it; the pack contradicts a timestamped head")
                 return None
             compared = "it matches the event_hash the retirement receipt sealed"
         else:
             compared = "its record is retired, so its head is compared with nothing"
-        retired = f"{label}retired {span_label} {where}; not counted; {compared}"
+        retired = f"{label}{span_label} {where}; not counted; {compared}"
     else:
         if seq in stubs:
             print(f"NOTICE anchor seq={seq}: the anchored record is a hash-only stub; its event_hash is the one the "
@@ -14078,14 +14361,18 @@ def _check_anchoring_shape(listed, seals):
             raise ValueError("seal")
 
 
-def verify_anchors(manifest, record_fetch, source, roots_for, record_times=None, retired=None, verify_token=None):
+def verify_anchors(manifest, record_fetch, source, roots_for, record_times=None, retired=None, verify_token=None,
+                   last_held=None):
     """Verify the manifest's chain-head anchors. Returns PASSED, FAILED or
     CANNOT_EVALUATE and prints the coverage report. `record_times` (seq ->
     epoch, from timestamp_recording_fetcher) saves re-fetching records the
     chain walk already read. `retired` is what the walk read as retired
     (its retired_out): an anchor whose record a sound receipt retired is
-    judged against that receipt and never counted. `verify_token`
-    replaces verify_tsa_token in the self-test only."""
+    judged against that receipt and never counted. `last_held` is the last
+    record the walk read, which every line names as the pack's last one, and
+    -1 for a pack that holds none; the manifest's to_sequence stands in for it
+    when it is not given.
+    `verify_token` replaces verify_tsa_token in the self-test only."""
     version = manifest.get("schema_version", "1.0")
     if version == "1.0":
         print("ANCHORS: none (manifest 1.0 predates anchoring)")
@@ -14124,7 +14411,7 @@ def verify_anchors(manifest, record_fetch, source, roots_for, record_times=None,
     except (KeyError, TypeError, ValueError) as exc:
         print(f"ERROR: manifest anchoring section is malformed ({exc})", file=sys.stderr)
         return CANNOT_EVALUATE
-    if chain != chain_for_prefix(manifest.get("prefix", "")):
+    if chain != chain_for_prefix(manifest.get("prefix", "audit/")):
         check.fail(f"FAIL anchoring: chain {chain} does not match the manifest prefix {manifest.get('prefix')!r}")
         return FAILED
     if source is None and (listed or anchoring["state"] != "unanchored"):
@@ -14134,16 +14421,24 @@ def verify_anchors(manifest, record_fetch, source, roots_for, record_times=None,
         return _verify_listed_and_found(anchoring, entry, listed, seals, (lo, hi), record_fetch, source,
                                         roots_for, check, record_times or {}, frozenset(manifest_stubs(manifest)),
                                         claim_scope(manifest) == CLAIM_CHAIN_TO_HEAD,
-                                        retired_anchor_spans(retired), verify_token)
+                                        retired_anchor_spans(retired), verify_token,
+                                        hi if last_held is None else last_held)
     except OSError as exc:
         print(f"ERROR: cannot read the anchor objects ({exc})", file=sys.stderr)
         return CANNOT_EVALUATE
 
 
 def _verify_listed_and_found(anchoring, entry, listed, seals, window, record_fetch, source, roots_for, check,
-                             record_times, stubs=frozenset(), to_head=False, retired_spans=(), verify_token=None):
+                             record_times, stubs=frozenset(), to_head=False, retired_spans=(), verify_token=None,
+                             last_held=None):
     chain, reason = entry["chain"], entry["reason"]
+    # `hi` is the last sequence the manifest claims, `last` the last record the
+    # pack holds. They differ only in a pack whose records stop before its
+    # claim (range_status).
     lo, hi = window
+    last = hi if last_held is None else last_held
+    is_after = (f"after this pack's last record seq={last}" if last >= 0
+                else "past the end of this pack, which holds no audit records")
     covered = []
     # Verified anchors after a chain_to_head claim: the chain went on past
     # what the pack holds.
@@ -14182,6 +14477,12 @@ def _verify_listed_and_found(anchoring, entry, listed, seals, window, record_fet
             if m:
                 discovered.add(int(m.group(1)))
         for seq in sorted(discovered - listed_seqs):
+            if to_head and hi < seq <= last:
+                # The pack holds records past its own claim: range_status
+                # fails it, and this anchor names no later head.
+                print(f"NOTICE anchor seq={seq}: after the range this pack's manifest states ({lo}..{hi}), and not after "
+                      f"its last record seq={last}; not judged")
+                continue
             if to_head and seq > hi:
                 # The pack claims the whole chain up to its head at hi. A
                 # verified anchor past it is evidence of records beyond the
@@ -14191,15 +14492,13 @@ def _verify_listed_and_found(anchoring, entry, listed, seals, window, record_fet
                     beyond.append(seq)
                     print(
                         f"COVERAGE anchor seq={seq}: a verified anchor ({detail}) names chain {chain} at "
-                        f"seq={seq}, after this pack's last record seq={hi}; the pack claims the chain only up to "
-                        f"seq={hi}")
+                        f"seq={seq}, {is_after}; the pack claims the chain only up to seq={hi}")
                 elif verdict == "cannot":
                     check.cannot_evaluate(
-                        f"ERROR: anchor seq={seq} is after this pack's last record seq={hi} and could not be "
+                        f"ERROR: anchor seq={seq} is {is_after}, and could not be "
                         f"evaluated ({detail}); whether history is missing is not known")
                 else:
-                    print(f"NOTICE anchor seq={seq}: after this pack's last record seq={hi}, and not evidence "
-                          f"of a later chain head ({detail})")
+                    print(f"NOTICE anchor seq={seq}: {is_after}, and not evidence of a later chain head ({detail})")
                 continue
             if not lo <= seq <= hi:
                 outside += 1
@@ -14279,16 +14578,17 @@ def _verify_listed_and_found(anchoring, entry, listed, seals, window, record_fet
     else:
         line = (f"ANCHORS OK: verified through seq={anchored_through}, "
                 f"{witness_count[0]}/{witness_count[1]} witnesses")
-        if state == "partially_anchored":
-            line += f"; seq={anchored_through + 1}..{hi} not yet anchored"
+        if state == "partially_anchored" and anchored_through < min(hi, last):
+            line += f"; seq={anchored_through + 1}..{min(hi, last)} not yet anchored"
         if seal_notes:
             line += "; " + "; ".join(seal_notes)
     print(line)
     if beyond:
-        print(f"COVERAGE NOT ESTABLISHED through seq={max(beyond)}: every anchor this pack holds verified, but it "
+        print(f"COVERAGE NOT ESTABLISHED through seq={max(beyond)}: no anchor of this pack failed, but it "
               f"claims chain {chain} only up to its head at seq={hi}, and a timestamp authority saw the chain at "
-              f"seq={max(beyond)}. The pack was built before that head, or records after seq={hi} were removed, "
-              f"or the anchor names another gateway's chain of the same name; nothing in the pack can say which. "
+              f"seq={max(beyond)}. The pack may have been built before that head, "
+              f"{f'records after seq={last}' if last >= 0 else 'its records'} may have been removed, or the anchor "
+              f"may name another gateway's chain of the same name; nothing in the pack says which. "
               f"Get a pack that runs through seq={max(beyond)}.")
         return COVERAGE_NOT_ESTABLISHED
     return PASSED
@@ -14666,19 +14966,196 @@ def restored_backup_suffix(manifest):
     return f" [restored backup: {section['backup_id']}, restore test {section['test_id']}]"
 
 
-def required_coverage_status(manifest, require_through):
+def verified_reach(stored, verified):
+    """The last sequence up to which the walk verified every record the pack
+    holds, or None. `stored` and `verified` are its stored_out and
+    verified_out. Meant for a walk that passed: it then left no gap but the
+    ones retirement receipts account for."""
+    reach = None
+    for seq in sorted(stored):
+        if seq not in verified:
+            break
+        reach = seq
+    return reach
+
+
+def range_status(manifest, stored):
+    """The range the manifest says the pack covers, against the records the
+    pack holds (`stored`, the walk's stored_out: one that could not be read is
+    there, and fails in the walk). Returns (status, what the verdict says of it
+    or None).
+
+    FAILED when the pack holds a record outside that range: no generator
+    writes one. COVERAGE_NOT_ESTABLISHED when the records stop before the
+    range does, or when there are none. A generator asked for a sequence its
+    chain had not reached writes such a manifest, and so does whoever takes
+    the last records out of an unsigned pack; nothing in the pack tells the
+    two apart. CANNOT_EVALUATE when a bound is not a sequence. A manifest with
+    neither bound and no `claim` claims no range: the records it lists are all
+    there is to check, and a NOTICE says so. With a `claim` it has already
+    failed, or could not be evaluated (check_claim). A pack that starts after its range does has a
+    gap, which fails in the walk."""
+    lo, hi = manifest.get("from_sequence"), manifest.get("to_sequence")
+    stated = not (lo is None and hi is None)
+    if stated and not (_is_count(lo) and _is_count(hi)):
+        print(f"ERROR: the manifest's from_sequence and to_sequence must be unsigned integers, and are {lo!r} and "
+              f"{hi!r}; what the pack should hold is not known", file=sys.stderr)
+        return CANNOT_EVALUATE, None
+    outside = [seq for seq in stored if stated and not lo <= seq <= hi]
+    if outside:
+        print(f"FAIL range: the manifest says the pack covers seq={lo}..{hi}, and the pack holds "
+              f"{len(outside)} record(s) outside it ({_seq_range(sorted(outside))})")
+        return FAILED, None
+    if not stored:
+        print(f"COVERAGE NOT ESTABLISHED: the pack holds no audit records, so none was verified. "
+              + (f"Its manifest says it covers seq={lo}..{hi}. " if stated else "")
+              + "The chain may have had no record there when the pack was built, or its records may have been removed; "
+                "nothing in the pack says why.")
+        return COVERAGE_NOT_ESTABLISHED, "the pack holds no audit records"
+    if not stated:
+        if manifest.get("claim") is None:
+            print("NOTICE: the manifest does not say which sequences the pack covers; it only lists records, and the "
+                  "chain may hold others")
+        return PASSED, None
+    last = max(stored)
+    if last < hi:
+        missing = hi - last
+        span = f"seq={hi}" if missing == 1 else f"seq={last + 1}..{hi}"
+        print(f"COVERAGE NOT ESTABLISHED through seq={hi}: the manifest says the pack covers seq={lo}..{hi}, and its "
+              f"last record is seq={last}. {missing} sequence(s) it claims are not in this pack, {span}. The pack may "
+              f"have been asked for more than the chain held, or its last records may have been removed; nothing in "
+              f"the pack says why.")
+        return COVERAGE_NOT_ESTABLISHED, f"the manifest claims records through seq={hi}, and the last one is seq={last}"
+    return PASSED, None
+
+
+def path_exists(path):
+    """Whether anything is at `path`. A place the reader may not look into is not
+    said to hold nothing: the read that follows names the error."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def required_coverage_status(stored, verified, chain_passed, require_through, in_range=True):
     """--require-through: the reader's own expectation of how far the pack
-    reaches, independent of the manifest's (possibly unsigned) claim. A pack
-    that stops before it is COVERAGE_NOT_ESTABLISHED; None when not asked."""
+    reaches. It is compared with the sequence up to which the walk verified
+    every record (verified_reach), never with what the manifest claims. A pack that stops
+    before it is COVERAGE_NOT_ESTABLISHED, and so is one whose chain did not
+    verify, or that holds a record outside its manifest's range (`in_range`
+    False): it reaches nothing. PASSED when not asked."""
     if require_through is None:
         return PASSED
-    hi = manifest.get("to_sequence")
-    if isinstance(hi, int) and not isinstance(hi, bool) and hi >= require_through:
-        print(f"COVERAGE: the pack reaches seq={hi}, at or after the required seq={require_through}")
+    reach = verified_reach(stored, verified)
+    if chain_passed and in_range and reach is not None and reach >= require_through:
+        print(f"COVERAGE: the pack reaches seq={reach}, at or after the required seq={require_through}")
         return PASSED
-    print(f"COVERAGE NOT ESTABLISHED through seq={require_through}: the pack's last record is seq={hi}, "
-          f"before the sequence you required (--require-through)")
+    why = ("the walk over the pack's records did not pass (see above)" if not chain_passed
+           else "the pack holds records outside the range its manifest states (see above)" if not in_range
+           else "the pack holds no audit records" if not stored
+           else "the pack's first record was not verified" if reach is None
+           else f"the pack's last record is seq={reach}, before the sequence you required (--require-through)"
+           if reach == max(stored)
+           else f"the pack's records were verified only up to seq={reach}, before the sequence you required "
+                f"(--require-through)")
+    print(f"COVERAGE NOT ESTABLISHED through seq={require_through}: {why}")
     return COVERAGE_NOT_ESTABLISHED
+
+
+# The closing entry of the pack's chain, beside the manifest: a copy of the
+# marker a gateway writes to the write-once store when it ends a chain. Its
+# `final_next_sequence` is how many records it says the chain has, so a pack
+# that ends before that is short of it, however well its links hold. The entry
+# is a statement in the pack: no signature covers it, and nothing here reads
+# the store. Every line below says what the entry states, never what the
+# gateway did. A generator ships it only when the pack reaches the last record
+# the store holds.
+CHAIN_FINALIZED_FILE = "chain-finalized.json"
+CHAIN_FINALIZATION_SCHEMA = "meilynx.chain-finalization.v1"
+
+
+def check_chain_end(manifest, pack_dir, stored, verified):
+    """(status, records the entry counts after the pack's last one) of the
+    pack against the closing entry it ships. `stored` holds the sequence of
+    each record the pack holds, read or not (the walk's stored_out), and is
+    None when no record was looked for. `verified` maps the sequence of each
+    record the walk verified to its hash (of a hash-only stub, to the hash it
+    states): the entry's last hash is compared with that, never with what the
+    manifest says of the record. A pack without an entry PASSES and says
+    nothing: a chain that is still open has none.
+    COVERAGE_NOT_ESTABLISHED when the entry counts records after the pack's
+    last one, or when the pack holds records the entry does not count; FAILED
+    when the entry is of another chain or its last hash is not the last
+    record's; CANNOT_EVALUATE when the entry cannot be read, when the records
+    were not looked for, or when the last one was not read and verified in full
+    (the walk says why)."""
+    path = Path(pack_dir) / CHAIN_FINALIZED_FILE
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return PASSED, 0
+    except OSError as exc:
+        print(f"ERROR: {CHAIN_FINALIZED_FILE} beside the manifest cannot be looked for ({exc})", file=sys.stderr)
+        return CANNOT_EVALUATE, 0
+    if not os.path.isfile(path):
+        print(f"ERROR: {CHAIN_FINALIZED_FILE} is in the pack and is not a file this verifier can read (for example a "
+              f"directory, or a link to nothing it can reach)", file=sys.stderr)
+        return CANNOT_EVALUATE, 0
+    try:
+        entry = json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"ERROR: {CHAIN_FINALIZED_FILE} cannot be read ({exc})", file=sys.stderr)
+        return CANNOT_EVALUATE, 0
+    entry = entry if isinstance(entry, dict) else {}
+    # An entry may leave the last hash out: earlier gateways wrote none, and an
+    # empty chain has none. A null is a value, and not a hash.
+    final, names_hash, last_hash = (entry.get("final_next_sequence"), "final_event_hash" in entry,
+                                    entry.get("final_event_hash"))
+    if (entry.get("schema") != CHAIN_FINALIZATION_SCHEMA or not _is_count(final)
+            or final >= 2 ** 64 or names_hash and not (isinstance(last_hash, str) and _EVENT_HASH_RE.fullmatch(last_hash))):
+        print(f"ERROR: {CHAIN_FINALIZED_FILE} is not a chain's closing entry this verifier reads "
+              f"({CHAIN_FINALIZATION_SCHEMA}). Re-run with an updated verifier.", file=sys.stderr)
+        return CANNOT_EVALUATE, 0
+    chain = chain_for_prefix(manifest.get("prefix", "audit/"))
+    if chain is None or entry.get("chain_name") != chain:
+        packed = "no chain the manifest's prefix names" if chain is None else f"chain {chain!r}"
+        print(f"FAIL chain end: {CHAIN_FINALIZED_FILE} names chain {entry.get('chain_name')!r}, and this is a pack of "
+              f"{packed}")
+        return FAILED, 0
+    if stored is None:
+        print("CANNOT EVALUATE chain end: this verifier did not read the pack's records (see above), so they were not "
+              "compared with the closing entry")
+        return CANNOT_EVALUATE, 0
+    held = 1 + max(stored, default=-1)
+    states = f"the closing entry in this pack states {final} record(s) for chain {chain}"
+    ends = f"the pack ends at seq={held - 1}" if held else "the pack holds no audit records"
+    if held < final:
+        missing = final - held
+        span = f"seq={held}" if missing == 1 else f"seq={held}..{final - 1}"
+        print(f"RECORDS MISSING: {states}, and {ends}. {missing} record(s) the entry counts are not in this pack, "
+              f"{span}. No signature covers the entry.")
+        return COVERAGE_NOT_ESTABLISHED, missing
+    if held > final:
+        # Counted, not subtracted: a pack of one window may start after `final`.
+        print(f"COVERAGE NOT ESTABLISHED: {states}, and this pack holds {sum(s >= final for s in stored)} record(s) "
+              f"after them, which the entry does not count. No signature covers the entry.")
+        return COVERAGE_NOT_ESTABLISHED, 0
+    if held and held - 1 not in verified:
+        print(f"CANNOT EVALUATE chain end: the record at seq={held - 1}, the last one the closing entry counts, was "
+              f"not verified")
+        return CANNOT_EVALUATE, 0
+    if held and names_hash and verified[held - 1] != last_hash:
+        print(f"FAIL chain end: the closing entry names {last_hash} as the hash of the chain's last record, and the "
+              f"record at seq={held - 1} has the hash {verified[held - 1]}")
+        return FAILED, 0
+    compared = ("" if not held else ", with the hash the entry names" if names_hash
+                else "; the entry names no hash for it")
+    print(f"CHAIN END: {states}, and {ends}{compared}. No signature covers the entry.")
+    return PASSED, 0
 
 
 # ── Witness files and verification receipts ────────────────────────────────
@@ -14746,11 +15223,17 @@ def required_coverage_status(manifest, require_through):
 # version refuses a chain whose records carry answer numbers.
 # Since 0.32.0 a content-stripped pack of a v2 chain (manifest 2.0 with the
 # 1.5 content claim) is read. An earlier version refuses it (exit 2).
+# Since 0.33.0 the closing entry of a chain (chain-finalized.json beside the
+# manifest) is read: a pack that ends before the last record it counts exits 4
+# and the verifier says how many. An earlier version ignores the file. And a pack
+# of one window that starts inside its chain verifies, with a notice that its
+# first record's link to the one before it was not checked; an earlier version
+# fails it as a chain break.
 #
 # --receipt FILE writes what the run concluded as a content-free JSON
 # receipt (`meilynx.verification_receipt.v1`, RFC 8785 bytes).
 
-VERIFIER_VERSION = "0.32.0"
+VERIFIER_VERSION = "0.33.0"
 WITNESS_MANIFEST_FORMAT = "meilynx.witness_manifest.v1"
 WITNESS_MANIFEST_NAME = "witness-manifest.json"
 WITNESS_SIGNATURE_DOMAIN = WITNESS_MANIFEST_FORMAT.encode("ascii") + b"\x00"
@@ -15086,11 +15569,16 @@ def _witness_signed_head(wf, m, chain, h, keys):
     return None, f"signed by gateway key {statement['key_fingerprint']}"
 
 
-def judge_witness(witness_path, manifest, records, pins, roots_for, keys, report=print, retired=None):
+def judge_witness(witness_path, manifest, records, pins, roots_for, keys, report=print, retired=None, stored=None,
+                  verified=None):
     """Judge the pack against a witness file. Returns a WitnessOutcome whose
     status is PASSED, FAILED, CANNOT_EVALUATE or COVERAGE_NOT_ESTABLISHED.
-    `records` is seq -> record as the chain walk read it; `retired` is what
-    the walk read as retired. A head inside a retired span is not coverage:
+    `records` is seq -> event_hash of every record and stub the chain walk
+    read (its held_out), and `stored`, when given, the sequences of those the
+    pack holds, read or not (its stored_out): the pack's first and last record
+    are the first and last of these, whatever range the manifest claims, or
+    when it claims none. `retired` is what the walk read as retired. A head
+    inside a retired span is not coverage:
     it is reported as retired, never counted, and never the head the pack is
     witnessed through. At the span's last sequence it is compared with the
     hash the receipt sealed, and a counted head that differs fails."""
@@ -15104,7 +15592,7 @@ def judge_witness(witness_path, manifest, records, pins, roots_for, keys, report
         out.manifest_sha256 = hashlib.sha256(raw).hexdigest()
         m = json.loads(raw)
         check_witness_shape(m)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         report(f"ERROR: --witness {witness_path}: cannot read the witness file ({exc})")
         out.status = CANNOT_EVALUATE
         return out
@@ -15130,12 +15618,16 @@ def judge_witness(witness_path, manifest, records, pins, roots_for, keys, report
         out.status = CANNOT_EVALUATE
         return out
     out.bound = True
-    chain = chain_for_prefix(manifest.get("prefix", ""))
-    lo, hi = manifest.get("from_sequence"), manifest.get("to_sequence")
-    if chain is None or not _is_count(lo) or not _is_count(hi):
-        report("ERROR: --witness: the pack's chain or sequence bounds cannot be read")
+    chain = chain_for_prefix(manifest.get("prefix", "audit/"))
+    if chain is None:
+        report("ERROR: --witness: the manifest's prefix names no chain")
         out.status = CANNOT_EVALUATE
         return out
+    # An empty pack ends before every head.
+    stored = records.keys() if stored is None else stored
+    lo, hi = min(stored, default=0), max(stored, default=-1)
+    ends = f"the pack ends at seq={hi}" if stored else "the pack holds no audit records"
+    gone = "records after its last one" if stored else "its records"
     for c in m["contradictions"]:
         earlier = f", after seq={c['earlier_seq']}" if c["earlier_seq"] is not None else ""
         report(f"NOTICE witness: the control plane recorded a {c['kind']} on chain {c['chain']} at seq={c['seq']}"
@@ -15148,7 +15640,8 @@ def judge_witness(witness_path, manifest, records, pins, roots_for, keys, report
     if entry and entry["omitted_earlier_heads"]:
         report(f"NOTICE witness: {entry['omitted_earlier_heads']} earlier head(s) of chain {chain} are not in the file")
 
-    failures, cannot, counted = [], [], []
+    failures, cannot, counted, unverified, stated = [], [], [], [], []
+    stubs = manifest_stubs(manifest)
     retired_spans = retired_head_spans(retired)
     for h in heads:
         seq, basis = h["seq"], h["basis"]
@@ -15178,7 +15671,7 @@ def judge_witness(witness_path, manifest, records, pins, roots_for, keys, report
             if sealed is not None and sealed != h["event_hash"] and verdict == "counted":
                 witness = "a timestamp authority saw" if basis == WITNESS_BASIS_TIMESTAMP else "the gateway reported"
                 failures.append(f"FAIL witness seq={seq} ({basis}, {detail}): {witness} head "
-                                f"{h['event_hash'][:16]}... at seq={seq}, the last record of the span retired "
+                                f"{h['event_hash'][:16]}... at seq={seq}, the last record of the span "
                                 f"{span[2]} (seq={span[0]}..{span[1]}), but the retirement receipt at seq={span[3]} "
                                 f"sealed {sealed[:16]}... for it; the pack contradicts a witnessed head")
                 continue
@@ -15187,34 +15680,48 @@ def judge_witness(witness_path, manifest, records, pins, roots_for, keys, report
             if sealed is not None:
                 compared = ("; it names another event_hash than the retirement receipt sealed" if sealed != h["event_hash"]
                             else "; it matches the event_hash the retirement receipt sealed")
-            report(f"NOTICE witness seq={seq} ({basis}): retired {span[2]} (seq={span[0]}..{span[1]}); not counted"
+            report(f"NOTICE witness seq={seq} ({basis}): {span[2]} (seq={span[0]}..{span[1]}); not counted"
                    + compared)
             continue
-        record = records.get(seq) if lo <= seq <= hi else None
+        held = records.get(seq)
+        what = "hash-only stub" if seq in stubs else "record"
         if verdict == "not_counted":
             out.not_counted += 1
-            disagrees = record is not None and record.get("event_hash") != h["event_hash"]
+            disagrees = bool(held) and held != h["event_hash"]
             report(f"NOTICE witness seq={seq} ({basis}): not counted: {detail}"
-                   + ("; it names another event_hash than the pack's record" if disagrees else ""))
+                   + (f"; it names another event_hash than the pack's {what}" if disagrees else ""))
             continue
         out.counted += 1
+        if seq < lo:
+            report(f"NOTICE witness seq={seq} ({basis}): before this pack's first record seq={lo}; not judged")
+            continue
+        if seq <= hi and not held:
+            why = "states no event_hash" if seq in records else "could not be read as that record" if seq in stored else "is not in this pack"
+            report(f"NOTICE witness seq={seq} ({basis}): the {what} at that sequence {why}; not compared")
+            continue
         counted.append((seq, h["event_hash"], basis, at))
         if seq > hi:
             out.after += 1
-            report(f"COVERAGE witness seq={seq} ({basis}, {detail}): names chain {chain} at seq={seq}, after this "
-                   f"pack's last record seq={hi}")
-        elif seq < lo:
-            report(f"NOTICE witness seq={seq} ({basis}): before this pack's first record seq={lo}; not judged")
-        elif record is None:
-            report(f"NOTICE witness seq={seq} ({basis}): the record at that sequence was not read; not compared")
-        elif record.get("event_hash") != h["event_hash"]:
+            report(f"COVERAGE witness seq={seq} ({basis}, {detail}): names chain {chain} at seq={seq}, "
+                   + (f"after this pack's last record seq={hi}" if stored else "and this pack holds no audit records"))
+        elif held != h["event_hash"]:
             witness = "a timestamp authority saw" if basis == WITNESS_BASIS_TIMESTAMP else "the gateway reported"
             failures.append(f"FAIL witness seq={seq} ({basis}, {detail}): {witness} head "
-                            f"{h['event_hash'][:16]}... at seq={seq}, but the pack's record there has "
-                            f"{str(record.get('event_hash'))[:16]}...; the pack contradicts a witnessed head")
+                            f"{h['event_hash'][:16]}... at seq={seq}, but the pack's {what} there has "
+                            f"{str(held)[:16]}...; the pack contradicts a witnessed head"
+                            + (("; its hash was not recomputed" if seq in stubs else "")
+                               if verified is None or seq in verified else f"; the {'stub' if seq in stubs else 'record'} was not verified in full (see above)"))
         else:
             out.matched += 1
-            report(f"WITNESS seq={seq} ({basis}, {detail}): matches the pack's record")
+            sound = verified is None or seq in verified
+            report(f"WITNESS seq={seq} ({basis}, {detail}): names the event_hash the pack's "
+                   f"{what} states"
+                   + ("; it was not verified in full (see above)" if not sound
+                      else "; its hash was not recomputed" if seq in stubs else ""))
+            if sound and seq in stubs:
+                stated.append(seq)
+            if not sound:
+                unverified.append(seq)
     if counted:
         top = max(counted, key=lambda x: (x[0], x[2] == WITNESS_BASIS_TIMESTAMP))
         out.through = {"seq": top[0], "event_hash": top[1], "basis": top[2], "at": top[3]}
@@ -15225,43 +15732,50 @@ def judge_witness(witness_path, manifest, records, pins, roots_for, keys, report
     elif cannot:
         out.status = CANNOT_EVALUATE
     elif not counted:
-        report(f"WITNESS COVERAGE NOT ESTABLISHED: no witnessed head of chain {chain} counts"
-               + (f"; {out.retired} witnessed head(s) are in retired spans, which no pack covers" if out.retired
+        report(f"WITNESS COVERAGE NOT ESTABLISHED: no witnessed head of chain {chain} "
+               + ("that counts could be compared with a record of this pack" if out.counted else "counts")
+               + (f"; {out.retired} witnessed head(s) are in spans the ledger calls retired, which this pack does not hold"
+                   if out.retired
                   else "")
                + ("" if signed or not heads else "; pass --witness-key to count reported heads in a signed file"))
         out.status = COVERAGE_NOT_ESTABLISHED
     elif out.after:
         top = out.through
         report(f"WITNESS COVERAGE NOT ESTABLISHED through seq={top['seq']}: the control plane witnessed chain {chain} "
-               f"at seq={top['seq']} ({top['basis']}, {top['at']}), and the pack ends at seq={hi}. The pack was built "
-               f"before that head, or records after seq={hi} were removed. Get a pack that runs through "
+               f"at seq={top['seq']} ({top['basis']}, {top['at']}), and {ends}. The pack may have "
+               f"been built before that head, or {gone} may have been removed. Get a pack that runs through "
                f"seq={top['seq']}.")
         out.status = COVERAGE_NOT_ESTABLISHED
+    elif unverified:
+        report(f"WITNESS: chain {chain}: the pack's records at {out.matched} witnessed head(s) state the event_hash each "
+               f"head names, and the verifier did not verify the record(s) at {_seq_range(sorted(set(unverified)))} in "
+               f"full (see above)")
     else:
         top = out.through
-        report(f"WITNESS OK: chain {chain} matches {out.matched} witnessed head(s) inside the pack, witnessed through "
+        report(f"WITNESS OK: chain {chain} matches {out.matched} witnessed head(s) inside the pack"
+               + (f" ({len(stated)} at a hash-only stub, whose hash was not recomputed)" if stated else "")
+               + f", witnessed through "
                f"seq={top['seq']} ({top['basis']}, {top['at']}); the pack is tamper-evident against the witnessed "
                f"heads, not proven complete")
     return out
 
 
-def verification_receipt(code, manifest, manifest_bytes, records, signature_status, witness, require_through,
-                         args_allow_unsigned, pins, tsa_root_ids, verifier_bytes, now=None):
-    """The `meilynx.verification_receipt.v1` document of one run."""
+def verification_receipt(code, manifest, manifest_bytes, held, signature_status, witness, reached,
+                         require_through, args_allow_unsigned, pins, tsa_root_ids, verifier_bytes, now=None):
+    """The `meilynx.verification_receipt.v1` document of one run. `held` is
+    seq -> event_hash of every record and stub the walk read: the bounds and
+    the last hash are of those records, never of the range the manifest
+    claims, and are null when none was read. `reached` is whether the run
+    passed (exit 0 or 3) and the walk verified every record the pack holds (a
+    hash-only stub by its links and the hash it states): coverage is
+    established in no other run."""
     verdicts = {EXIT_OK: "pass", EXIT_FAIL: "fail", EXIT_CANNOT_EVALUATE: "cannot_evaluate",
                 EXIT_UNSIGNED: "unsigned", EXIT_COVERAGE_NOT_ESTABLISHED: "coverage_not_established"}
     gateway, source = pack_gateway(manifest)
     if witness is not None and witness.bound:
         gateway, source = witness.proxy_id, "witness_file"
-    lo, hi = manifest.get("from_sequence"), manifest.get("to_sequence")
-    lo, hi = (lo if _is_count(lo) else None), (hi if _is_count(hi) else None)
-    head = None
-    if hi is not None:
-        record = records.get(hi)
-        head = record.get("event_hash") if isinstance(record, dict) else None
-        if head is None:
-            head = next((e.get("stored_event_hash") for e in manifest.get("events", [])
-                         if isinstance(e, dict) and e.get("sequence") == hi), None)
+    lo, hi = min(held, default=None), max(held, default=None)
+    head = held.get(hi)
     if not (isinstance(head, str) and _EVENT_HASH_RE.fullmatch(head)):
         head = None
     try:
@@ -15271,10 +15785,8 @@ def verification_receipt(code, manifest, manifest_bytes, records, signature_stat
     if witness is None and require_through is None:
         coverage = "not_checked"
     else:
-        reached = witness is None or (witness.bound and witness.status == PASSED)
-        if require_through is not None:
-            reached = reached and hi is not None and hi >= require_through
-        coverage = "established" if reached else "not_established"
+        met = witness is None or (witness.bound and witness.status == PASSED)
+        coverage = "established" if met and reached else "not_established"
     events = manifest.get("events")
     return {
         "format": RECEIPT_FORMAT,
@@ -15293,7 +15805,7 @@ def verification_receipt(code, manifest, manifest_bytes, records, signature_stat
             "records": len(events) if isinstance(events, list) else 0,
         },
         "chains": [{
-            "chain": chain_for_prefix(manifest.get("prefix", "")),
+            "chain": chain_for_prefix(manifest.get("prefix", "audit/")),
             "from_sequence": lo,
             "to_sequence": hi,
             "head_event_hash": head,
@@ -15721,7 +16233,7 @@ def stubs_problem(manifest):
         if previous is not None and seq <= previous:
             return f"manifest {version} stubs are not distinct sequences in order"
         previous = seq
-        if stub["reason"] not in STUB_REASONS:
+        if not isinstance(stub["reason"], str) or stub["reason"] not in STUB_REASONS:
             return (f"manifest {version} stub reason {stub['reason']!r} is not one this verifier reads "
                     f"({', '.join(STUB_REASONS)}). Re-run with an updated verifier.")
         if not isinstance(stub["field"], str) or not stub["field"]:
@@ -15768,8 +16280,9 @@ RETIREMENT_LEDGER_FIELDS = ('sequence', 'recomputed_event_hash') + RETIREMENT_LE
 
 def manifest_retirements_error(manifest):
     """None when the manifest's retirements ledger is where its version says
-    (exactly in 1.6, where it is required), else the message to print before
-    exiting 2. A ledger is never ignored: one on an earlier version cannot be
+    (1.6, and a 2.0 chain manifest; required in both), else the message to
+    print before exiting 2. A ledger is never ignored: one on an earlier
+    version, or on the manifest of a 2.0 system package, cannot be
     evaluated."""
     version = manifest.get("schema_version", "1.0")
     if version not in ("1.6", "2.0") or manifest.get("kind") == "system":
@@ -16316,6 +16829,17 @@ def judge_retention_policies(copies, keys, pack_project, report=print):
     return (None if unknown else revisions), failures, unknown
 
 
+def policy_state_by_revision(by_receipt):
+    """{policy revision: state} of the receipts that name it. One receipt that
+    failed its policy check makes the revision 'failed'; otherwise the first
+    state that is not 'checked' stands."""
+    states = {}
+    for *_, rev, state in by_receipt:
+        if state == 'failed' or states.get(rev) in (None, 'checked'):
+            states[rev] = state
+    return states
+
+
 def retired_policy_phrase(states):
     """How a verdict names the policy check of the receipts it relied on:
     `states` maps a policy revision to 'checked', 'not_supplied' or
@@ -16332,19 +16856,59 @@ def retired_policy_phrase(states):
                      for s in ('checked', 'failed', 'not_supplied', 'not_checked') if s in by)
 
 
+def retirements_line(retired):
+    """The summary of the spans a walk read as retired. `main` prints it after
+    the evidence keys, which can refuse the key of a receipt."""
+    phrase = retired_policy_phrase(retired['policy'])
+    return ((f"RETIREMENTS: {retired['records']} record(s) retired under {retired['receipts']} sealed retirement(s)"
+             if not retired['unsound'] else
+             f"RETIREMENTS: the ledger calls {retired['records']} record(s) retired under {retired['receipts']} "
+             f"receipt(s), {len(retired['unsound'])} of them not verified (see above)")
+            + f", policy revision {', '.join(map(str, retired['revisions']))}; "
+            + ('the retention policy was not checked' if phrase == 'policy not checked' else phrase))
+
+
+WITNESS_NOT_JUDGED = "NOTICE: --witness was not judged: the pack's records could not be evaluated"
+
+
 def retired_head_spans(retired):
     """[(first, last, label, receipt, last_event_hash)] of the spans a walk
-    read as retired, each labelled with the policy revision its receipt names
+    read as retired, `label` being "retired under ..." (or, when the walk did
+    not verify the receipt, what the ledger calls it), each labelled with the policy revision its receipt names
     and how far the policy was checked, for the witnessed heads that fall
     inside one. `last_event_hash` is the hash the receipt sealed for the
-    span's last record (None when the walk did not report it)."""
+    span's last record (None when the walk did not report it, or did not
+    verify the receipt against its ledger entry)."""
     out = []
     last_hashes = (retired or {}).get('last_event_hashes') or {}
     for first, last, receipt, rev, state in (retired or {}).get('by_receipt', ()):
-        note = {'checked': '', 'not_supplied': f' (policy revision {rev} not supplied)',
-                'failed': ' (the policy check failed)'}.get(state, ' (policy not checked)')
-        out.append((first, last, f'under policy revision {rev}{note}', receipt, last_hashes.get(last)))
+        note = {'checked': '', 'not_supplied': f' (policy revision {rev} not supplied)'}.get(
+            state, ' (policy not checked)')
+        if receipt in (retired.get('unsound') or ()):
+            out.append((first, last, f'called retired by the ledger, under policy revision {rev} (receipt not verified)',
+                        receipt, last_hashes.get(last)))
+            continue
+        out.append((first, last, f'retired under policy revision {rev}{note}', receipt, last_hashes.get(last)))
     return out
+
+
+def drop_after_failed_receipts(verified, retired):
+    """Take out of `verified` every record after a span whose receipt failed:
+    nothing accounts for that gap. A receipt whose only fault is that no key
+    checked it did not fail; one that is itself after such a span, or that was
+    not verified, retires nothing, and `retired` says so."""
+    if not retired:
+        return
+    while True:
+        retired['unsound'] = sorted({*retired['unsound'], *(
+            receipt for _, _, receipt, *_ in retired['by_receipt'] if receipt not in verified)})
+        failed = set(retired['unsound']) - (set(retired['unchecked']) - set(retired.get('unevaluated', ())))
+        start = min((last for _, last, receipt, *_ in retired['by_receipt'] if receipt in failed), default=None)
+        late = [] if start is None else [seq for seq in verified if seq > start]
+        if not late:
+            return
+        for seq in late:
+            del verified[seq]
 
 
 def retired_anchor_spans(retired):
@@ -16356,7 +16920,7 @@ def retired_anchor_spans(retired):
     unchecked one cannot be evaluated, and a failed one covers nothing."""
     retired = retired or {}
     sound = set(retired.get('sound') or ())
-    unchecked = set(retired.get('unchecked') or ())
+    unchecked, unsound = (set(retired.get(name) or ()) for name in ('unchecked', 'unsound'))
     policy = {receipt: state for _, _, receipt, _, state in retired.get('by_receipt', ())}
     out = []
     for first, last, label, receipt, last_hash in retired_head_spans(retired):
@@ -16365,7 +16929,7 @@ def retired_anchor_spans(retired):
         elif receipt in unchecked:
             standing = 'unchecked'
         else:
-            standing = 'sound'
+            standing = 'failed' if receipt in unsound else 'sound'
         out.append((first, last, label, receipt, last_hash, standing))
     return out
 
@@ -16622,6 +17186,24 @@ def control_plane_self_test():
                                     for l in sink),
           "an unpublished schema_version fails", '\n'.join(sink))
 
+    failed = []
+    for value in ('ab' * 32, None):
+        edited = manifest_for(texts)
+        edited['control_plane']['events'][2]['stored_event_hash'] = value
+        passed, _ = walk(texts, edited)
+        failed.append(not passed and any("control-plane seq=2: the manifest's stored_event_hash" in l for l in sink))
+    check('cp5b', all(failed), "a manifest entry whose stored_event_hash is not its control-plane record's fails",
+          '\n'.join(sink))
+
+    passed, _ = walk(texts[:3])
+    short = list(sink)
+    empty, _ = walk([])
+    check('cp5c', passed and any(l.startswith('CONTROL-PLANE OK: 3 ') for l in short) and empty
+          and any('lists no control-plane records, so none was checked' in l for l in sink)
+          and not any('CONTROL-PLANE OK' in l for l in sink),
+          "a control-plane section that ends before its chain did passes, and an empty one says that none was checked",
+          '\n'.join(short + sink))
+
     no_section = {'schema_version': '1.3'}
     stray = dict(manifest_for(texts), schema_version='1.2')
     wrong_prefix = manifest_for(texts)
@@ -16641,7 +17223,13 @@ def control_plane_self_test():
             'cp_anchor_event_hash': 'e' * 64},
     }
     failures, warnings, lines = receipt_anchor_findings(receipts, records)
-    check('cp7', len(failures) == 1 and 'decision receipt r-mismatch' in failures[0]
+    named = manifest_for(texts)
+    _, unread = walk(texts, named, missing=(0,))
+    unmet = set()
+    _, unread_warnings, _ = receipt_anchor_findings({7: receipts[7]}, unread, unmet)
+    check('cp7', unmet == {7} and 'which the manifest lists at control-plane seq=0; the record there could not be read' in unread_warnings[0]
+          and 'cites control-plane' not in unread_warnings[0]
+          and len(failures) == 1 and 'decision receipt r-mismatch' in failures[0]
           and len(warnings) == 1 and warnings[0].startswith('WARN receipt_anchor_outside_pack seq=9')
           and lines == ['RECEIPT ANCHOR OK seq=7 receipt=r-match control-plane seq=0'],
           "a receipt anchor matches, mismatches, or lies outside the pack",
@@ -16854,8 +17442,10 @@ def segment_self_test():
               "a sequence held twice with different bytes fails as segment_fork", out)
 
         passed, out, _ = run(tmp, 'gap', [seg(0, 1), seg(3, 4)], seqs=[0, 1, 3, 4])
-        check('26g', not passed and 'FAIL seq=3: chain break' in out and out.count('FAIL') == 1,
-              "a hole between segments fails: the record after it does not link to the one before", out)
+        check('26g', not passed and 'FAIL seq=2..2: 1 record(s) missing' in out and 'FAIL seq=3: chain break' in out
+              and out.count('FAIL') == 2,
+              "a hole between segments fails: its sequence is missing, and the record after it does not link to the "
+              "one before", out)
 
         passed, out, _ = run(tmp, 'truncated', [seg(0, 1), seg(2, 3)], seqs=range(4))
         check('26h', passed and out.count('PASS seq=') == 4,
@@ -17029,6 +17619,8 @@ def receipt_self_test():
     record it cites, and the manifest's `decision_receipts` index."""
     import contextlib
     import io
+    import subprocess
+    import tempfile
 
     ok = True
 
@@ -17104,6 +17696,46 @@ def receipt_self_test():
 
     on_chain = lambda recs: [cite(recs[0], run_chain, 'ai_contribution'), cite(recs[1], run_chain, 'hold')]
     run_prefix = f'audit/{run_chain}/'
+
+    # 28w — a receipt whose control-plane anchor fails is not a verified
+    # record: the pack does not reach it, and it is no verified end.
+    cp = [load_control_plane_record(t.encode('utf-8')) for t, _ in _CONTROL_PLANE_V1_VECTORS]
+    got = []
+    for anchor, cp_genesis in ((cp[0]['event_hash'], genesis_hash()), ('f' * 64, genesis_hash()),
+                               (cp[0]['event_hash'], 'f' * 64)):
+        raw, manifest = pack(run_prefix, on_chain, cp_anchor_event_id=cp[0]['event_id'], cp_anchor_event_hash=anchor)
+        manifest.update({'schema_version': '1.3', 'hash_algorithm': 'SHA-256', 'window': 'A', 'signing_deferred': True,
+                         'from_sequence': 0, 'to_sequence': 2, 'claim': {
+                             'scope': CLAIM_INTERVAL, 'from_sequence': 0, 'to_sequence': 2}, 'control_plane': {
+            'chain_family': 'control-plane', 'prefix': 'control-plane/', 'hash_algorithm': 'SHA-256',
+            'hash_version': 'v1', 'genesis_hash': cp_genesis, 'verified': True, 'records_checked': len(cp),
+            'events': [{'sequence': n, 'event_id': r['event_id'], 'stored_event_hash': r['event_hash'],
+                        'recomputed_event_hash': r['event_hash']} for n, r in enumerate(cp)]}})
+        manifest['anchoring'] = {'state': 'unanchored', 'chains': [{
+            'chain': run_chain, 'reason': 'no_anchors_found', 'anchored_through_seq': None,
+            'unanchored_tail': {'from_seq': 0, 'to_seq': 2}, 'anchors': [], 'seals': []}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'records' / 'control-plane').mkdir(parents=True)
+            for seq, body in raw.items():
+                (root / 'records' / record_file_name(seq)).write_bytes(body)
+            for seq, (text, _) in enumerate(_CONTROL_PLANE_V1_VECTORS):
+                (root / 'records' / 'control-plane' / control_plane_record_name(seq)).write_text(text, encoding='utf-8')
+            (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            (root / CHAIN_FINALIZED_FILE).write_text(json.dumps({
+                'schema': CHAIN_FINALIZATION_SCHEMA, 'chain_name': run_chain, 'final_next_sequence': 3,
+                'final_event_hash': json.loads(raw[2])['event_hash']}), encoding='utf-8')
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                  str(root / 'manifest.json'), '--records', str(root / 'records'), '--allow-unsigned',
+                                  '--require-through', '2'], capture_output=True, text=True)
+        got.append((run.returncode, run.stdout + run.stderr))
+    check('28w', [g[0] for g in got] == [EXIT_OK, EXIT_FAIL, EXIT_FAIL]
+          and 'COVERAGE: the pack reaches seq=2' in got[0][1] and 'CHAIN END: ' in got[0][1]
+          and 'FAIL receipt anchor' in got[1][1]
+          and all('COVERAGE: the pack reaches' not in g[1] and 'CHAIN END: ' not in g[1]
+                  and 'CANNOT EVALUATE chain end: the record at seq=2' in g[1] for g in got[1:]),
+          'a decision receipt whose control-plane anchor fails, or could not be compared, is not a verified record: the pack does not reach it, '
+          'and it is not the verified end of the chain', '\n'.join(g[1] for g in got))
 
     # 28e — D8: a tampered decider, outcome, deadline or credential status fails
     # verification at the receipt record (its stored hash kept).
@@ -17255,6 +17887,29 @@ def receipt_self_test():
           and len(unnamed_warns) == 1 and 'chain=(not recorded) sequence=1' in unnamed_warns[0],
           'the flat chain is checked under its tenant-scoped id, and an unnamed entry is matched by its hash or warned',
           f'{flat_out}\n{unnamed_out}')
+
+    raw, manifest = pack(run_prefix, lambda recs: [dict(cite(recs[1], None, 'hold'), event_id=None)])
+    raw[1] = b'{'
+    unread_ok, unread_out = verify(raw, manifest)
+    check('28t', not unread_ok and 'names no chain, and sequence 1 of this pack failed above' in unread_out
+          and 'is not in this pack' not in unread_out,
+          'a citation that names no chain is not called outside the pack when the record at its sequence could not be '
+          'read', unread_out)
+    # 28v — a sequence in a citation that is not a number names no record.
+    shapes = lambda recs: [dict(cite(recs[1], chain, 'hold'), sequence_number=[1])  # noqa: E731
+                           for chain in (run_chain, None)]
+    raw, manifest = pack(run_prefix, shapes)
+    shapes_ok, shapes_out = verify(raw, manifest)
+    check('28v', shapes_ok and len(lines(shapes_out, 'WARN receipt_evidence_outside_pack')) == 2,
+          'a citation whose sequence is a list is warned about, with no Python error', shapes_out)
+    held = []
+    for evidence in (on_chain, wrong('event_hash', '2' * 64)):
+        raw, manifest = pack(run_prefix, evidence)
+        held.append({})
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify_manifest_with(lambda s: raw[s], manifest, verified_out=held[-1])
+    check('28u', sorted(held[0]) == [0, 1, 2] and sorted(held[1]) == [0, 1],
+          'a decision receipt whose evidence disagrees with the pack is not among the verified records', f'{held}')
 
     # 28m — the manifest's decision_receipts index: an older manifest without
     # it is accepted with a note; an unlisted receipt, an extra entry, a wrong
@@ -17772,6 +18427,7 @@ def content_carry_forward_self_test():
         schema_version='v1.18', event_kind='mcp_tool_call', event_id='evt-tool-call', request_id='req-tool-7',
         timestamp_utc='2026-10-10T12:00:01Z', model_requested='', action='allow', input_tokens=0, output_tokens=0,
         mcp_event=dict(_V1_5_MCP_TOOL_CALL_FIXTURE_PAYLOAD), customer=dict(_V1_18_CUSTOMER_NONE_FIXTURE),
+        sequence_number=0,
     )
     mcp_118['event_hash'] = recompute_event_hash(mcp_118, 0, genesis_hash())
     mcp_118['previous_hash'] = genesis_hash()
@@ -18021,12 +18677,22 @@ def exchange_self_test():
         unlisted = _exchange_selftest_manifest(shipped, stubs=())
         passed, _, out = walk(unlisted)
         broken['unlisted'] = not passed and f'FAIL seq={stub_seq}: hash recomputation disagrees' in out
+        # Of a stub's schema_version only v1 or v2 is read.
+        broken['any v1 format'] = not stub_problems(dict(stub, schema_version='v1.999'), stub_seq, {})
+        for label, value, member in (('stated', '0' * 64, 'stored_event_hash'), ('stated null', None, 'stored_event_hash'),
+                                     ('recomputed null', None, 'recomputed_event_hash')):
+            stated = json.loads(json.dumps(manifest))
+            stated['events'][stub_seq][member] = value
+            passed, _, out = walk(stated)
+            broken[label] = not passed and f"is not the manifest's {member}" in out
+        listed = manifest['events'][stub_seq]
+        broken['recomputed empty'] = not stub_problems(stub, stub_seq, dict(listed, recomputed_event_hash=''))
         if not all(broken.values()):
             print(f"  {broken!r}", file=sys.stderr)
         check('32g', all(broken.values()),
               'a stub whose event_hash is not the signed one, whose previous_hash breaks the link, that carries '
-              'more than its coordinates or another sequence, that stands for an unreadable record, or that the '
-              'manifest does not list, fails (exit 1)')
+              'more than its coordinates or another sequence, whose manifest entry states another hash, that '
+              'stands for an unreadable record, or that the manifest does not list, fails (exit 1)')
 
         held = {stub_seq: (STUB_EVENT_ID, stub['event_hash'])}
         cite = {'chain_id': chain_for_prefix(_EXCHANGE_SELFTEST_PREFIX), 'sequence_number': stub_seq, 'event_id': 'evt-x3', 'event_hash': stub['event_hash'],
@@ -19756,10 +20422,11 @@ def anchor_self_test():
         for ev in events:
             (records / record_file_name(ev["sequence_number"])).write_bytes(json.dumps(ev).encode("utf-8"))
 
-        def run(manifest, source=DirectoryAnchorSource(anchors_dir)):
+        def run(manifest, source=DirectoryAnchorSource(anchors_dir), verify_token=None, last_held=None):
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                status = verify_anchors(manifest, local_fetcher(records), source, roots.get)
+                status = verify_anchors(manifest, local_fetcher(records), source, roots.get,
+                                        verify_token=verify_token, last_held=last_held)
             return status, out.getvalue()
 
         status, output = run(manifest_with(unanchored))
@@ -19824,15 +20491,41 @@ def anchor_self_test():
 
         # 25aa: the claim decides whether an anchor past the last record is
         # judged. The same truncated window, stated as an interval: a notice;
-        # stated as the chain up to its head: judged.
+        # stated as the chain up to its head: judged, and with a token that
+        # verifies, coverage is not established.
         interval = dict(truncated, claim={"scope": CLAIM_INTERVAL, "from_sequence": 0, "to_sequence": 1})
         to_head = dict(truncated, claim={"scope": CLAIM_CHAIN_TO_HEAD, "from_sequence": 0, "to_sequence": 1})
         interval_status, interval_output = run(interval)
         head_status, head_output = run(to_head)
+        later_status, later_output = run(to_head, verify_token=stub_ok)
         check("25aa", interval_status == PASSED and "were not judged" in interval_output
-              and head_status == CANNOT_EVALUATE and "after this pack's last record seq=1" in head_output,
-              "an anchor past an interval claim is not judged; past a chain_to_head claim it is",
-              interval_output + head_output)
+              and head_status == CANNOT_EVALUATE and "after this pack's last record seq=1" in head_output
+              and later_status == COVERAGE_NOT_ESTABLISHED
+              and "COVERAGE NOT ESTABLISHED through seq=2: no anchor of this pack failed, but" in later_output
+              and "records after seq=1 may have been removed" in later_output
+              and "nothing in the pack says which" in later_output,
+              "an anchor past an interval claim is not judged; past a chain_to_head claim it is, and one that "
+              "verifies leaves coverage not established and names no one cause",
+              interval_output + head_output + later_output)
+        got = [run(to_head, last_held=-1, **given) for given in ({"verify_token": stub_ok}, {})]
+        check("25aa2", [g[0] for g in got] == [COVERAGE_NOT_ESTABLISHED, CANNOT_EVALUATE]
+              and all("past the end of this pack, which holds no audit records" in g[1] and "last record seq=" not in g[1]
+                      for g in got) and "its records may have been removed" in got[0][1],
+              "no line about an anchor names a last record of a pack that holds none", repr(got))
+        status, output = run(to_head, last_held=4, verify_token=stub_ok)
+        check("25aa3", status == PASSED and "not after its last record seq=4; not judged" in output
+              and "COVERAGE" not in output,
+              "an anchor after the range the manifest states and not after the pack's last record names no later head",
+              output)
+        absent = records / record_file_name(2)
+        kept = absent.read_bytes()
+        absent.unlink()
+        status, output = run(dict(to_head, to_sequence=2, claim=dict(to_head["claim"], to_sequence=2)), last_held=1,
+                             verify_token=stub_ok)
+        absent.write_bytes(kept)
+        check("25aa4", status == FAILED and "FAIL anchor seq=2: " in output and "cannot read the anchored record" in output,
+              "an unlisted anchor inside the range a chain_to_head manifest states fails when its record is not in the "
+              "pack", output)
 
     # 25ab: reading the claim. Stated, inferred from the evidence class,
     # contradicted by the manifest (a failure), or unreadable (exit 2).
@@ -19864,7 +20557,7 @@ def anchor_self_test():
           and outcomes[7][0] == PASSED and "the whole chain self-test from seq=0 up to its head at seq=9" in outcomes[7][1]
           and claim_outcome(dict(local, claim={"scope": CLAIM_INTERVAL, "from_sequence": 0, "to_sequence": 9}))[0]
           == FAILED
-          and [claim_quiet(required_coverage_status, base, n) for n in (None, 9, 10)]
+          and [claim_quiet(required_coverage_status, {9: ''}, {9: ''}, True, n) for n in (None, 9, 10)]
           == [PASSED, PASSED, COVERAGE_NOT_ESTABLISHED]
           and {"coverage-claim-v1", "evidence-modes-v1"} <= VERIFIER_CAPABILITIES,
           "a claim is read as stated or inferred from the evidence class; one that contradicts the manifest fails; "
@@ -20400,25 +21093,80 @@ def check_evidence_manifest_signature(manifest, kind, keys):
         fingerprint
 
 
+def manifest_head_chain(manifest):
+    """[the chain a signed head of this pack names], read from the manifest: a
+    pack of stubs alone has no full record to say it. A v2 chain's manifest names it. A
+    v1 chain's does when its prefix is the gateway's own name for the chain;
+    the name a run has in a bucket is not one a head carries. [] when the
+    manifest does not say: a head beside the records is then of this pack."""
+    if manifest.get('hash_version') == RECORD_V2_SCHEMA_VERSION:
+        chain = manifest.get('chain')
+        return [chain['chain_id']] if isinstance(chain, dict) and isinstance(chain.get('chain_id'), str) else []
+    chain = chain_for_prefix(manifest.get('prefix', 'audit/'))
+    return [chain] if chain in SOURCE_TO_CHAIN_ID.values() else []
+
+
+def path_named(path):
+    """Whether a directory holds this name, also as a link to nothing. A name
+    that cannot be looked up is not said to be absent."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def beside(path, name):
+    """`name` in the directory of the file at `path`. When `path` is a link and
+    its directory holds no such name, in the directory of the file it leads to."""
+    here = Path(path).parent / name
+    return here if path_named(here) else Path(os.path.realpath(path)).parent / name
+
+
+def signed_heads_root(records):
+    """The directory that holds head-signatures/: the records directory, or that
+    of a records file. None when the records are read from a bucket."""
+    if not records:
+        return None
+    path = Path(records)
+    return path if path.is_dir() else beside(path, HEAD_SIGNATURES_DIR).parent
+
+
 def load_head_signatures(records_dir):
     """[(file name, document or None, problem or None)] under
     records/head-signatures/, sorted by name."""
     if records_dir is None:
         return []
     directory = Path(records_dir) / HEAD_SIGNATURES_DIR
-    if not directory.is_dir():
-        return []
     out = []
-    for path in sorted(directory.iterdir()):
-        if not path.is_file():
+    try:
+        if not directory.is_dir():
+            if not path_named(directory):
+                return []
+            # Asked again, because Path.is_dir may hold back why it says no.
+            os.stat(directory)
+            return [('', None, 'cannot be read (it is not a directory)')]
+        paths = sorted(path for path in directory.iterdir() if os.path.isfile(path) or path.name.endswith('.json'))
+        gone = {path for path in paths if not os.path.isfile(path)}
+    except OSError as exc:
+        return [('', None, f'cannot be read ({exc})')]
+    for path in paths:
+        if path in gone:
+            out.append((path.name, None, 'cannot be read (for example a directory, or a link to nothing it can reach)'))
             continue
         if not _HEAD_SIGNATURE_NAME.fullmatch(path.name):
             out.append((path.name, None, 'is not named {head_sequence:020}.json'))
             continue
         try:
             out.append((path.name, json.loads(path.read_bytes()), None))
+        except RecursionError:
+            out.append((path.name, None, 'is nested too deep to be read'))
         except ValueError as exc:
             out.append((path.name, None, f'is not JSON ({exc})'))
+        except OSError as exc:
+            out.append((path.name, None, f'cannot be read ({exc})'))
     return out
 
 
@@ -20647,9 +21395,17 @@ def _covered_by(document, approvals, chain_id, run_id, records):
     return seq + 1, None
 
 
-def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report=print):
+def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report=print, held=None, stored=None,
+                              verified=None, retired=None):
     """The gateway evidence-key verdict over a pack, after the record walk.
-    `records` is seq -> record as the walk read it. Prints its lines and
+    `records` is seq -> record as the walk read it, `held`, when given,
+    seq -> event_hash of those and of the hash-only stubs, and `stored`, when
+    given, the sequences of those the pack holds, read or not: a signed head is
+    after the pack's last record when it is after the last of these, whatever
+    range the manifest claims. `verified`, when given, maps the sequence of each
+    record the walk verified to its hash: a head at any other record is not
+    counted, and a record whose signature fails here is taken out of it.
+    Prints its lines and
     returns (evidence_status, signature_status, verdict): evidence_status is
     PASSED, FAILED, CANNOT_EVALUATE or COVERAGE_NOT_ESTABLISHED (a verified
     signed head after a chain_to_head pack's last record); signature_status
@@ -20668,10 +21424,20 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
             keys.pinned_key_seqs[b['fingerprint']] = b['meta']['key_seq']
     if descriptor is not None and _is_count(descriptor.get('key_seq')):
         keys.pinned_key_seqs.setdefault(descriptor.get('key_fingerprint'), descriptor['key_seq'])
-    chains = sorted({c for c in (record_chain_id(e) for e in records.values() if isinstance(e, dict)) if c})
-    seqs = sorted(records)
-    hi = manifest.get('to_sequence') if _is_count(manifest.get('to_sequence')) else (seqs[-1] if seqs else None)
+    chains = sorted({c for c in (record_chain_id(e) for e in records.values() if isinstance(e, dict)) if c}
+                    | {c for c in walk.chains if c})
+    # The manifest's own chain is judged also when a full record names another,
+    # and where the manifest names none, a stub's chain is not known.
+    own_chain = manifest_head_chain(manifest)
+    prefix_chain = chain_for_prefix(manifest.get('prefix', 'audit/'))
+    named_chains = [] if manifest_stubs(manifest) and not own_chain and (stored is None or stored) else (
+        sorted({*chains, *own_chain}) or [prefix_chain] * (prefix_chain is not None))
+    held = {seq: r.get('event_hash') for seq, r in records.items()} if held is None else held
+    stored = held.keys() if stored is None else stored
+    hi = max(stored, default=-1)
+    stub_seqs = manifest_stubs(manifest)
     to_head = claim_scope(manifest) == CLAIM_CHAIN_TO_HEAD
+    claimed = manifest.get('to_sequence')
 
     # One organization and one scope per package: the manifest's must be the
     # attestations' (a version-1 project is the scope), and a v2 chain's cell
@@ -20773,6 +21539,23 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
             current = fingerprint
         return current
 
+    def key_replaced(chain, fingerprint, seq):
+        """Whether records held in full before a `seq` whose record is withheld
+        show that another key took over from this one: a rotation or a rekey
+        that names it as the old key, or another key's own start after this
+        one's. A later start of this key, or a rotation back to it, undoes that,
+        also one after `seq`: a gateway may sign the head of an earlier record
+        with a later key. Any other change may be in a record the pack holds as
+        a stub."""
+        on = [[e for e in kind if e['chain'] == chain] for kind in (walk.boundary_events, walk.rekeys, walk.rotations)]
+        starts = [(b['seq'], b['fingerprint']) for b in on[0]] + [(r['seq'], r['new']) for r in on[1]]
+        back_to = [(r['seq'], r['new']) for r in on[2]]
+        own = max((s for s, key in starts + back_to if key == fingerprint), default=None)
+        gone = [r['seq'] for r in on[1] if r['lost'] == fingerprint] + [r['seq'] for r in on[2] if r['old'] == fingerprint]
+        if own is not None:
+            gone += [s for s, key in starts if key != fingerprint]
+        return any(s < seq and (own is None or s > own) for s in gone)
+
     # Pending is not tampering: a key the control plane held
     # back seals evidence_key_signing_stopped {reason: pending_acknowledgement}
     # as the last record it signs. Its signatures up to that seal (and any it
@@ -20794,12 +21577,12 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
 
     credited = {}
     if attested:
-        below, unattested, unchecked, held = {}, {}, [], {}
+        below, unattested, unchecked, before_hold, failed_here = {}, {}, [], {}, []
         for seq, chain, fingerprint, pending in walk.facts:
             if fingerprint is None:
                 unchecked.append(seq)
             elif held_before(chain, fingerprint, seq, pending):
-                held.setdefault((fingerprint, chain), []).append(seq)
+                before_hold.setdefault((fingerprint, chain), []).append(seq)
             elif fingerprint not in table:
                 unattested.setdefault(fingerprint, []).append(seq)
             elif not pending:
@@ -20811,7 +21594,8 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
         for fingerprint, signed in unattested.items():
             failures.append(f'FAIL signatures: {len(signed)} record(s) {_seq_range(signed)} verify under {fingerprint}, '
                             f'a key no attestation in this pack covers')
-        for (fingerprint, chain), signed in held.items():
+            failed_here += signed
+        for (fingerprint, chain), signed in before_hold.items():
             notes.append(f'NOT ATTESTED (signed before the key was held back): {len(signed)} record(s) '
                          f'{_seq_range(signed)} signed by {fingerprint}, a key the control plane held back pending '
                          f'acknowledgement at seq={held_back[(chain, fingerprint)]} on chain {chain}; reported, not '
@@ -20819,6 +21603,11 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
         if unchecked:
             failures.append(f'FAIL signatures: {len(unchecked)} record(s) {_seq_range(unchecked)} carry a record_sig '
                             f'no attested key in this pack checks')
+            failed_here += unchecked
+        for seq in failed_here if verified is not None else ():
+            verified.pop(seq, None)
+        if retired:
+            retired['unchecked'] = [seq for seq in retired['unchecked'] if seq not in failed_here]
         for (fingerprint, chain, start), signed in sorted(below.items(), key=lambda kv: kv[1][0]):
             where = (f"before seq {start} on chain {chain} of run {v2_chain.get('run_id')}, where what its "
                      f"acknowledged_loss attestation covers begins" if start is not None and v2_chain is not None else
@@ -20833,6 +21622,7 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
         # A key that took over with no rotation the old key signed and no
         # acknowledged_loss attestation.
         acknowledged = {fp for fp, e in table.items() if e['ack']}
+        replaced = {}
         for chain in chains:
             events = sorted([(b['seq'], 1, 'boundary', b['fingerprint'], b['action']) for b in walk.boundary_events
                              if b['chain'] == chain]
@@ -20846,6 +21636,7 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
                     continue
                 if kind == 'rekey':
                     if fingerprint not in acknowledged:
+                        replaced.setdefault((chain, fingerprint), seq)
                         failures.append(f'FAIL seq={seq}: key replaced without acknowledgement: evidence_key_rekeyed '
                                         f'replaces {other} with {fingerprint}, and no acknowledged_loss attestation '
                                         f'for {fingerprint} is in this pack')
@@ -20854,11 +21645,19 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
                     continue
                 if previous is not None and fingerprint != previous and fingerprint not in judged:
                     if (previous, fingerprint) not in links and fingerprint not in acknowledged:
+                        replaced.setdefault((chain, fingerprint), seq)
                         failures.append(f'FAIL seq={seq}: key replaced without acknowledgement: {other} '
                                         f'announces {fingerprint} after {previous}, with no rotation the old key '
                                         f'signed and no acknowledged_loss attestation for {fingerprint} in this pack')
                     judged.add(fingerprint)
                 previous = fingerprint
+        # What such a key signed from there on is not verified, and none of its
+        # signatures is credited to it.
+        for _, fingerprint in replaced:
+            credited.pop(fingerprint, None)
+        for seq, chain, fingerprint, _ in walk.facts if verified is not None else ():
+            if seq >= replaced.get((chain, fingerprint), float('inf')):
+                verified.pop(seq, None)
 
         for fingerprint, entry in sorted(table.items(), key=lambda kv: kv[1]['key_seq']):
             for a in entry['ack']:
@@ -20905,7 +21704,9 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
             lines.append(f'  {len(credited[fingerprint])} record signature(s) under the key you pinned, '
                          f'{_seq_range(credited[fingerprint])}')
 
-    # Signed chain heads.
+    # Signed chain heads, after what a retirement receipt that failed takes with it.
+    if verified is not None:
+        drop_after_failed_receipts(verified, retired)
     beyond, heads_ok, heads_unchecked = [], [], 0
     for name, doc, problem in load_head_signatures(records_dir):
         if problem:
@@ -20950,37 +21751,64 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
         if head_problem:
             failures.append(f'FAIL signed head seq={head_seq}: {head_problem}')
             continue
-        if chain not in chains:
-            notes.append(f'NOTICE signed head seq={head_seq}: names chain {chain}, which no record in this pack is on; '
+        if named_chains and chain not in (*named_chains, prefix_chain):
+            of = ', '.join(sorted({*named_chains, prefix_chain} - {None}))
+            notes.append(f'NOTICE signed head seq={head_seq}: names chain {chain}, and this pack is of chain {of}; '
                          f'not judged')
             continue
-        if hi is not None and head_seq > hi:
+        if head_seq > hi and (to_head or hi >= 0):
             if to_head:
                 beyond.append(head_seq)
+                after = (f"after this pack's last record seq={hi}" if hi >= 0
+                         else 'past the end of this pack, which holds no audit records')
                 lines.append(f'COVERAGE signed head seq={head_seq}: a chain head signed by {fingerprint} names chain '
-                             f'{chain} at seq={head_seq}, after this pack\'s last record seq={hi}; the pack claims the '
-                             f'chain only up to seq={hi}')
+                             f'{chain} at seq={head_seq}, {after}')
             else:
                 notes.append(f'NOTICE signed head seq={head_seq}: after this window\'s last record seq={hi}; not judged')
             continue
         record = records.get(head_seq)
-        if record is None:
-            notes.append(f'NOTICE signed head seq={head_seq}: the record at that sequence is not in this pack; its '
-                         f'hash was not compared')
+        in_force = key_in_force(chain, head_seq)
+        partly = ('' if verified is None or head_seq in verified
+                  else f"; the {'stub' if head_seq in stub_seqs else 'record'} was not verified in full (see above)")
+        what = 'hash-only stub' if head_seq in stub_seqs else 'record'
+        if record is None and held.get(head_seq):
+            # A hash-only stub, or a record the walk read and did not verify:
+            # the hash it states is all there is to compare.
+            if held[head_seq] != statement['head_event_hash']:
+                failures.append(f"FAIL signed head seq={head_seq}: names head_event_hash "
+                                f"{statement['head_event_hash'][:16]}..., but the pack's {what} there states "
+                                f"{str(held[head_seq])[:16]}...; a head the gateway signed contradicts the pack{partly}")
+            elif (key_replaced(chain, fingerprint, head_seq) if head_seq in stub_seqs
+                  else in_force not in (None, fingerprint)):
+                # Beside a stub the pack may withhold the start of a later key.
+                why = ('another key replaced it before that sequence' if head_seq in stub_seqs else
+                       f'the key in force at seq={head_seq} is {in_force}')
+                failures.append(f'FAIL signed head seq={head_seq}: signed by {fingerprint}, but {why}{partly}')
+            else:
+                why = ('which was not verified in full (see above)' if verified is not None and head_seq not in verified
+                       else 'whose body is withheld' if head_seq in stub_seqs else 'which failed above')
+                notes.append(f'NOTICE signed head seq={head_seq}: names the event_hash the {what} at that sequence '
+                             f'states, {why}; not counted')
+            continue
+        if record is None or not record.get('event_hash'):
+            why = ('states no event_hash' if head_seq in held else 'could not be read as that record' if head_seq in stored
+                   else 'is not in this pack')
+            notes.append(f'NOTICE signed head seq={head_seq}: the {what} at that sequence {why}; its hash was not '
+                         f'compared')
             continue
         if statement['head_event_hash'] != record.get('event_hash'):
             failures.append(f"FAIL signed head seq={head_seq}: names head_event_hash "
                             f"{statement['head_event_hash'][:16]}..., but the pack's record at seq={head_seq} has "
-                            f"{str(record.get('event_hash'))[:16]}...; a head the gateway signed contradicts the pack")
+                            f"{str(record.get('event_hash'))[:16]}...; a head the gateway signed contradicts the "
+                            f"pack{partly}")
             continue
         if statement['hash_version'] != record_hash_version(record):
             failures.append(f"FAIL signed head seq={head_seq}: names hash_version {statement['hash_version']!r}, but "
-                            f"the record at seq={head_seq} is {record_hash_version(record)!r}")
+                            f"the record at seq={head_seq} is {record_hash_version(record)!r}{partly}")
             continue
-        in_force = key_in_force(chain, head_seq)
         if in_force is not None and in_force != fingerprint:
             failures.append(f'FAIL signed head seq={head_seq}: signed by {fingerprint}, but the key in force at '
-                            f'seq={head_seq} is {in_force}')
+                            f'seq={head_seq} is {in_force}{partly}')
             continue
         if held_head:
             notes.append(f'NOT ATTESTED (signed before the key was held back): signed head seq={head_seq} by '
@@ -20990,15 +21818,22 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
             start = credit_start(fingerprint, chain)
             if start is None or head_seq < start:
                 notes.append(f'NOT ATTESTED: signed head seq={head_seq} by {fingerprint} is below the first sequence '
-                             f'its attestation covers; reported, not counted' if v2_chain is None or start is not None else
+                             f'its attestation covers; reported, not counted' if start is not None else
+                             f'NOT ATTESTED: signed head seq={head_seq} by {fingerprint} on chain {chain}, which its '
+                             f'acknowledged_loss attestation does not cover; reported, not counted'
+                             if v2_chain is None else
                              f"NOT ATTESTED: signed head seq={head_seq} by {fingerprint} on chain {chain} of run "
                              f"{v2_chain.get('run_id')}, which its acknowledged_loss attestation does not cover: "
                              f"{after_loss(fingerprint)[1]}; reported, not counted")
                 continue
+        if verified is not None and head_seq not in verified:
+            notes.append(f'NOTICE signed head seq={head_seq}: names the event_hash the record at that sequence '
+                         f'states, which was not verified in full (see above); not counted')
+            continue
         heads_ok.append(head_seq)
     if heads_ok:
-        lines.append(f'SIGNED HEADS: {len(heads_ok)} verified ({_seq_range(sorted(heads_ok))}), each matching the '
-                     f'pack\'s record at its head_sequence')
+        lines.append(f'SIGNED HEADS: {len(heads_ok)} verified ({_seq_range(sorted(heads_ok))}), each naming the '
+                     f'event_hash the pack\'s record at its head_sequence states')
     if heads_unchecked:
         notes.append(f'NOTICE: {heads_unchecked} signed chain head(s) not checked: no pinned key')
 
@@ -21022,9 +21857,14 @@ def evaluate_gateway_evidence(manifest, keys, walk, records, records_dir, report
     for line in discontinuities + notes + lines + cannot + failures:
         report(line)
     if beyond:
+        # A pack may claim more than it holds (range_status says so).
+        ends = (f'claims the chain only up to its head at seq={claimed}' if _is_count(claimed) and claimed == hi
+                else f'holds the chain only up to seq={hi}' if hi >= 0 else 'holds no audit records')
+        gone = f'records after seq={hi}' if hi >= 0 else 'its records'
         report(f'COVERAGE NOT ESTABLISHED through seq={max(beyond)}: the gateway signed a chain head at '
-               f'seq={max(beyond)}, but this pack claims the chain only up to its head at seq={hi}. The pack was '
-               f'built before that head, or records after seq={hi} were removed; nothing in the pack can say which. '
+               f'seq={max(beyond)}, but this pack {ends}. The pack may '
+               f'have been built before that head, or {gone} may have been removed; nothing in the '
+               f'pack says why. '
                f'Get a pack that runs through seq={max(beyond)}.')
     if failures:
         status = FAILED
@@ -21789,10 +22629,12 @@ def retirement_self_test():
             (d / record_file_name(r['sequence_number'])).write_bytes(json.dumps(r).encode('utf-8'))
         return d
 
-    def walk(kept, manifest, keys=(public,)):
+    def walk(kept, manifest, keys=(public,), unread=None):
         out, cannot, retired = io.StringIO(), [], {}
         with tempfile.TemporaryDirectory() as tmp:
             d = write(tmp, kept)
+            if unread is not None:
+                (d / record_file_name(unread)).write_bytes(b'{')
             with contextlib.redirect_stdout(out):
                 passed = verify_manifest_with(local_fetcher(d), manifest, chain_keys=list(keys),
                                               cannot_evaluate_out=cannot, retired_out=retired)
@@ -21879,15 +22721,44 @@ def retirement_self_test():
     tampered[10] = dict(tampered[10], retention_retirement=payload)
     kept, manifest = pack(tampered, range(10, 13), ledger=ledger_of(one))
     passed, lines, _, _ = walk(kept, manifest)
-    check('44i', not passed and has(lines, 'FAIL seq=10') and has(lines, 'FAIL retirement seq=10'),
+    check('44i', not passed and has(lines, 'FAIL seq=10') and has(lines, 'FAIL retirement seq=10')
+          and has(lines, 'RETIREMENTS: the ledger calls 10 record(s) retired under 1 receipt(s), 1 of them not verified'),
           'a receipt edited after sealing fails its hash, and the span it claimed is not credited', f'{lines}')
+    # 44w — a receipt that is in the pack and does not parse, and one that is
+    # not in the pack.
+    kept, manifest = pack(one, range(10, 13))
+    p_unread, l_unread, _, _ = walk(kept, manifest, unread=10)
+    p_gone, l_gone, _, _ = walk(kept[1:], manifest)
+    check('44w', not p_unread and not p_gone
+          and has(l_unread, 'FAIL retirement seq=10: the retention.retirement record its ledger names could not be read')
+          and not has(l_unread, 'does not carry') and has(l_gone, 'FAIL retirement seq=10: the pack does not carry')
+          and all(has(got, '1 of them not verified (see above)') and not has(got, 'retired under 1 sealed')
+                  for got in (l_unread, l_gone)),
+          'a retirement receipt that could not be read is not called missing, and one the pack does not hold is; '
+          'neither retires anything', f'{l_unread} {l_gone}')
+    kept, manifest = pack(one, range(10, 13))
+    got = [walk([dict(kept[0], timestamp_utc=[]), *kept[1:]], manifest),
+           walk(*pack(build(13, {}), range(10, 13), ledger=ledger_of(one)))]
+    check('44x', all(not passed and has(lines, 'FAIL retirement seq=10: the record the pack holds at that sequence was '
+                                               'not verified as the retention.retirement record its ledger names')
+                     and not has(lines, 'does not carry') and not has(lines, 'could not be read')
+                     and has(lines, "as the manifest's ledger says; the receipts are checked after the walk")
+                     for passed, lines, _, _ in got),
+          'a record that is in the pack and is no retirement receipt that verified is not called missing',
+          f'{[g[1] for g in got]}')
+    passed, lines, _, retired = walk(*pack(one, range(10, 13), ledger=ledger_of(one, {10: {'last_event_hash': 'ab' * 32}})))
+    check('44y', not passed and retired.get('unsound') == [10]
+          and retired_head_spans(retired) == [
+              (0, 9, 'called retired by the ledger, under policy revision 1 (receipt not verified)', 10, None)],
+          "a last_event_hash only the ledger states is never taken for the one the receipt sealed", f'{lines} {retired}')
 
     # 44j — no key checks the receipt: the boundary was retired and the
     # reader pinned none. Cannot evaluate, never a pass.
     kept, manifest = pack(one, range(10, 13))
     passed, lines, cannot, retired = walk(kept, manifest, keys=())
     check('44j', passed and cannot and retired.get('unchecked') == [10]
-          and has(lines, 'CANNOT EVALUATE retirement seq=10: its record_sig was not checked'),
+          and has(lines, 'CANNOT EVALUATE retirement seq=10: its record_sig was not checked')
+          and has(lines, '1 of them not verified (see above)'),
           'a receipt whose signature no key can check is cannot evaluate', f'{passed} {cannot} {lines}')
 
     # 44k — a retention rule this verifier does not know is cannot
@@ -21899,6 +22770,7 @@ def retirement_self_test():
     kept2, manifest2 = pack(young, range(10, 13))
     passed2, lines2, _, _ = walk(kept2, manifest2)
     check('44k', passed and any('two_person_future' in p for _, p in cannot)
+          and has(lines, '1 of them not verified (see above)')
           and not passed2 and has(lines2, 'retires a record younger than the retention it states'),
           'an unknown retention rule is cannot evaluate, and a receipt inside its own retention fails',
           f'{cannot} {lines2}')
@@ -21906,10 +22778,21 @@ def retirement_self_test():
     # 44l — the command line: exit 0 on the retired pack (never saying
     # complete), 1 on the uncovered gap, 2 with no key, 2 for a ledger on a
     # 1.4 manifest, and 2 from a verifier that does not read 1.6.
-    def cli(kept, manifest, *extra, accept=('--allow-unsigned',)):
+    def cli(kept, manifest, *extra, accept=('--allow-unsigned',), entry=None, witnessed=(), attested=True,
+            attestations=None):
         with tempfile.TemporaryDirectory() as tmp:
             d = write(tmp, kept)
+            if attestations is not None:
+                (Path(tmp) / EVIDENCE_KEYS_DIR).mkdir()
+                (Path(tmp) / EVIDENCE_KEYS_DIR / ATTESTATIONS_FILE).write_bytes(attestations.read_bytes())
+            if entry is not None:
+                (Path(tmp) / CHAIN_FINALIZED_FILE).write_text(json.dumps(entry), encoding='utf-8')
             (Path(tmp) / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            if witnessed:
+                pin = Path(tmp) / 'pin.json'
+                pin.write_text(json.dumps(_self_test_witness(Path(tmp) / 'witness', witnessed)), encoding='utf-8')
+                extra = (*extra, '--witness', str(Path(tmp) / 'witness'), '--witness-key', str(pin),
+                         *(('--attestation-key', str(pin)) if attested else ()))
             run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
                                   str(Path(tmp) / 'manifest.json'), '--records', str(d), *accept, *extra],
                                  capture_output=True, text=True)
@@ -21919,7 +22802,7 @@ def retirement_self_test():
     key = ['--chain-signing-key', public.hex()]
     code_ok, out_ok = cli(kept, manifest, *key)
     code_gap, _ = cli(kept, dict(manifest, retirements=[]), *key)
-    code_nokey, _ = cli(kept, manifest)
+    code_nokey, out_unchecked = cli(kept, manifest)
     code_old, out_old = cli(kept, dict(manifest, schema_version='1.4'), *key)
     saved = SUPPORTED_MANIFEST_SCHEMA_VERSIONS
     globals()['SUPPORTED_MANIFEST_SCHEMA_VERSIONS'] = tuple(v for v in saved if v != '1.6')
@@ -21931,11 +22814,135 @@ def retirement_self_test():
                                         'revision 1 (retired, policy not checked)' in out_ok
           and not any(l.startswith('OK:') and 'complete' in l.lower() for l in out_ok.splitlines())
           and code_gap == EXIT_FAIL and code_nokey == EXIT_CANNOT_EVALUATE
+          and 'earlier record(s) retired' not in out_unchecked
           and code_old == EXIT_CANNOT_EVALUATE and 'carries retirements, which only 1.6 defines' in out_old
           and older is not None and "'1.6' is not one this verifier supports" in older,
           'the command line exits 0 on a retired prefix and never says complete, 1 on an uncovered gap, 2 when '
           'no key checks the receipt, and 2 for a ledger an older manifest version or verifier cannot read',
           f'{code_ok} {code_gap} {code_nokey} {code_old} {older} {out_ok[-1500:]}')
+
+    # 44z — a retirement record the ledger leaves out is not verified, so the
+    # closing entry's hash is not compared with it; and a pack with a ledger
+    # and no records fails, as it does with any other record missing.
+    kept, manifest = pack(one, range(0, 11), ledger=[])
+    stray_code, stray_out = cli(kept, manifest, *key, entry={
+        'schema': CHAIN_FINALIZATION_SCHEMA, 'final_next_sequence': 11, 'chain_name': 'proxy',
+        'finalized_at_utc': '2026-06-02T00:00:00Z', 'final_event_hash': kept[-1]['event_hash']})
+    kept, manifest = pack(one, range(10, 13))
+    none_code, none_out = cli([], dict(manifest, events=[]), *key)
+    check('44z', stray_code == EXIT_FAIL and "not in the manifest's retirements ledger" in stray_out
+          and 'CANNOT EVALUATE chain end: the record at seq=10' in stray_out and 'CHAIN END: ' not in stray_out
+          and none_code == EXIT_FAIL and 'FAIL retirement seq=10: the pack does not carry' in none_out,
+          'a retirement record the ledger leaves out is not the verified end of its chain, and a ledger in a pack '
+          'that holds no records fails', f'{stray_out[-1500:]} {none_out[-800:]}')
+
+    # 44aa — the receipt is signed by a key no attestation covers, which is
+    # found after the walk: its span is not said to be retired.
+    kept, manifest = pack(build(13, {10: (1, 9, 'local_chain', {})}), [0, *range(10, 13)])
+    found = walk(kept, manifest)[3]
+    code, out = cli(kept, dict(manifest, proxy_id='pxy_self_test'),
+                    witnessed=[(5, 'ab' * 32), (12, kept[-1]['event_hash'])])
+    check('44aa', code == EXIT_FAIL and 'a key no attestation in this pack covers' in out
+          and 'called retired by the ledger, under policy revision 1 (receipt not verified)' in out
+          and 'retired under policy revision 1' not in out
+          and 'RETIREMENTS: the ledger calls 9 record(s) retired under 1 receipt(s), 1 of them not verified' in out
+          and 'RETIREMENTS: 9 record(s) retired' not in out
+          and [retired_anchor_spans(dict(found, unsound=u))[0][-1] for u in ([], [10])] == ['sound', 'failed'],
+          'a witnessed head in the span of a retirement receipt whose key no attestation covers is not said to be '
+          'retired, and an anchor there is not judged against that receipt', out)
+
+    # 44ac — nor is a record after that span counted: nothing accounts for the gap.
+    tampered = [dict(r, retention_retirement=payload) if r['sequence_number'] == 10 else r for r in one]
+    kept, manifest = pack(tampered, range(10, 13), ledger=ledger_of(one))
+    entry = {'schema': CHAIN_FINALIZATION_SCHEMA, 'final_next_sequence': 13, 'chain_name': 'proxy',
+             'finalized_at_utc': '2026-11-24T00:00:00Z', 'final_event_hash': kept[-1]['event_hash']}
+    got = [cli(records, dict(told, proxy_id='pxy_self_test'), *key, entry=entry,
+               witnessed=[(12, records[-1]['event_hash'])], attested=False)
+           for records, told in ((kept, manifest), pack(one, range(10, 13)))]
+    # A receipt no key checked leaves the records after it to their own
+    # checks. One that also names a rule this verifier does not know does not.
+    other_public, other_sign = _ed25519_self_test_keypair(b'\x2d' * 32)
+    ruled = []
+    for changes in ({'retention_rule': 'two_person_future'}, {}):
+        kept, manifest = pack(build(13, {10: (0, 9, 'local_chain', changes)}), range(10, 13))
+        for r in kept[1:]:
+            r['record_sig'] = other_sign(record_sig_message('proxy', r['sequence_number'], r['event_hash'])).hex()
+        ruled.append(cli(kept, manifest, '--chain-signing-key', other_public.hex(),
+                         entry=dict(entry, final_event_hash=kept[-1]['event_hash'])))
+    check('44ac', [c for c, _ in ruled] == [EXIT_FAIL] * 2
+          and 'CANNOT EVALUATE chain end: the record at seq=12' in ruled[0][1] and 'CHAIN END: ' not in ruled[0][1]
+          and 'CHAIN END: ' in ruled[1][1] and [c for c, _ in got] == [EXIT_FAIL, EXIT_OK]
+          and 'CANNOT EVALUATE chain end: the record at seq=12' in got[0][1] and 'WITNESS OK' not in got[0][1]
+          and 'CHAIN END: ' in got[1][1] and 'WITNESS OK' in got[1][1],
+          'records after a span whose receipt failed, or names a rule this verifier does not know, are not counted '
+          'as verified', (got, ruled))
+
+    # Nor when the receipt's key fails the attestation check, or an unchecked
+    # receipt fails its policy check.
+    kept, manifest = pack(one, range(10, 13))
+    told = dict(manifest, proxy_id='pxy_self_test')
+    with tempfile.TemporaryDirectory() as tmp:
+        jwk = Path(tmp) / 'key.json'
+        jwk.write_text(json.dumps(_p256_self_test_jwk(3)), encoding='utf-8')
+        (Path(tmp) / 'policy.json').write_text('{"policy": {}}', encoding='utf-8')
+        policy = ('--retention-policy', str(Path(tmp) / 'policy.json'), '--retention-policy-key', str(jwk))
+        # The key of the later records is attested, the receipt's is not.
+        turned = pack(build(17, {10: (0, 9, 'local_chain', {})}, rotate_at=13), range(10, 17))
+        def attest(name, signer, **changes):
+            statement = {'format_version': ATTESTATION_FORMAT_VERSION, 'org_id': 'org', 'project_id': 'project',
+                         'proxy_id': 'pxy_self_test', 'fingerprint': chain_key_fingerprint(signer), 'key_seq': 2,
+                         'public_key_jwk': {'kty': 'OKP', 'crv': 'Ed25519', 'x': _b64url_text(signer)},
+                         'not_before': '2026-11-16T06:00:00Z', 'supersedes': None, 'reason': 'initial',
+                         'first_sequences': None, 'issued_at': '2026-11-16T06:00:00Z', **changes}
+            canonical = jcs_dumps(statement).encode('utf-8')
+            (Path(tmp) / name).write_text(json.dumps([{
+                'schema_version': '1', 'statement': statement, 'sha256': hashlib.sha256(canonical).hexdigest(),
+                'signature': base64.b64encode(_p256_self_test_sign(3, canonical)).decode('ascii'),
+                'key_id': p256_jwk_thumbprint(_p256_self_test_jwk(3)), 'public_key_jwk': _p256_self_test_jwk(3)}]),
+                encoding='utf-8')
+            return Path(tmp) / name
+
+        got = cli(turned[0], dict(turned[1], org_id='org', project_id='project', proxy_id='pxy_self_test'),
+                  '--attestation-key', str(jwk), attestations=attest('later.json', next_public),
+                  entry=dict(entry, final_next_sequence=17, final_event_hash=turned[0][-1]['event_hash']))
+        lost = [cli(kept, dict(told, org_id='org', project_id='project'), '--attestation-key', str(jwk),
+                    '--require-through', '12', entry=entry, attestations=attest(
+                        f'{first}.json', public, reason='acknowledged_loss', first_sequences={'proxy': first}))
+                for first in (12, 10)]
+        copy = cli(kept, told, *policy, witnessed=[(12, 'ab' * 32)], attested=False)
+        reach = cli(kept, told, *key, *policy, '--require-through', '12')
+        empty = cli([], dict(told, events=[], retirements=[], from_sequence=0, to_sequence=4), *policy)
+    check('44ae', [c for c, _ in lost] == [EXIT_OK] * 2 and 'NOT ATTESTED: 2 record(s) seq=10..11 signed by' in lost[0][1]
+          and 'NOT ATTESTED' not in lost[1][1] and all('RETIREMENTS: 10 record(s) retired under 1 sealed' in o for _, o in lost)
+          and got[0] == EXIT_FAIL and 'FAIL signatures: ' in got[1] and 'CHAIN END: ' not in got[1]
+          and 'CANNOT EVALUATE chain end: the record at seq=16' in got[1],
+          'a receipt under a key no attestation covers fails, and the records after its span are not counted; one '
+          'signed before the first record its attestation covers is named NOT ATTESTED and still allows its gap', (got, lost))
+    check('44af', reach[0] == empty[0] == EXIT_FAIL and all('FAIL retention policy' in g[1] for g in (reach, empty))
+          and 'COVERAGE: the pack reaches seq=12' in reach[1] and 'did not verify' not in reach[1]
+          and 'the pack holds no audit records, so none was verified' in empty[1],
+          'a policy copy that fails is exit 1, also beside a pack without records, and does not say that the records '
+          'failed', f'{reach} {empty}')
+
+    # 44ab — records that cannot be evaluated are compared with no witness.
+    code, out = cli(kept, dict(manifest, proxy_id='pxy_self_test'), witnessed=[(12, 'ab' * 32)], attested=False)
+    other = cli(kept, dict(manifest, proxy_id='pxy_self_test', hash_version='v9'), *key, witnessed=[(12, 'ab' * 32)],
+                attested=False)
+    later = cli(kept, dict(manifest, proxy_id='pxy_self_test', control_plane={}), witnessed=[(12, 'ab' * 32)],
+                attested=False)
+    # A receipt after the span of one that failed retires nothing either.
+    held = dict.fromkeys((3, 4, 9, 10), 'ab' * 32)
+    two = {'by_receipt': [(1, 2, 3, 1, 'checked'), (7, 8, 9, 1, 'checked')], 'unsound': [3], 'unchecked': []}
+    drop_after_failed_receipts(held, two)
+    spans = [label for _, _, label, *_ in retired_head_spans(two)]
+    check('44ad', held == {} and two['unsound'] == [3, 9] and all('called retired by the ledger' in t for t in spans),
+          'a receipt after a span whose receipt failed retires nothing', f'{held} {two} {spans}')
+    check('44ab', copy[0] == EXIT_FAIL and WITNESS_NOT_JUDGED in copy[1] and 'FAIL retention policy' in copy[1] and all(c == EXIT_CANNOT_EVALUATE and o.count(WITNESS_NOT_JUDGED) == 1 and 'WITNESS' not in o
+                      for c, o in ((code, out), other))
+          and later[0] == EXIT_FAIL and WITNESS_NOT_JUDGED in later[1] and 'FAIL witness' not in later[1],
+          'a witness file beside a pack whose retirement receipt no key checked, or whose hash version this verifier '
+          'does not know, is not judged, and a NOTICE says so, also when a control-plane section then fails the run',
+          f'{out} {other} {later} {copy}')
 
     # 44v — the key rotated at 13, and the record that announced the first
     # key was retired with 0..9. With only the new key, 10..13 (the receipt
@@ -21977,7 +22984,8 @@ def retirement_self_test():
     kept3, through = pack(late, range(10, 15))
     passed3, lines3, cannot3, retired3 = walk(kept3, through)
     check('44n', not passed and has(lines, "FAIL retirement seq=14: it covers the gap seq=0..9 this walk met, but it "
-                                           "is after the pack's last record seq=12; a gap is retired only under a "
+                                           "is after the last sequence the manifest lists, seq=12; a gap is retired "
+                                           "only under a "
                                            "receipt the same walk verifies")
           and not passed2 and has(lines2, 'FAIL seq=0..9: 10 record(s) missing and no sealed retirement covers them')
           and passed3 and not cannot3 and retired3.get('spans') == [(0, 9)],
@@ -22352,7 +23360,9 @@ def gateway_evidence_key_self_test():
     the attestation pin (38c), and the command line's exit codes over a
     signed pack with the right pin (38d), a wrong pin (38e), no pin (38f), a
     reader-pinned gateway key (38g), an unsigned pack (38h), a tampered
-    record (38i), a truncated pack against a later signed head (38j), a
+    record (38i), a truncated pack against a later signed head (38j), one of
+    hash-only stubs alone against a signed head (38j3, 38j4), a window
+    against a later one (38j5), a
     manifest re-signed by an unattested key (38k), a rotation (38l), an
     acknowledged rekey (38m), an unacknowledged one (38n), records signed
     below an acknowledged key's first covered sequence (38o), the unsigned
@@ -22435,11 +23445,11 @@ def gateway_evidence_key_self_test():
         return seal(CHAIN_SIGNING_STARTED, dict({'algorithm': 'ed25519', 'public_key': key[0].hex(),
                                                  'public_key_fingerprint': fp(key[0]), 'key_seq': key_seq}, **extra))
 
-    def build(steps):
+    def build(steps, request_id='req-{}'):
         """steps: [(admin-action fields, or None for a model request; signer or None)]."""
         records, prev = [], genesis_hash()
         for seq, (extra, signer) in enumerate(steps):
-            r = {'schema_version': 'v1.1', 'source': 'proxy', 'event_id': f'evt-{seq}', 'request_id': f'req-{seq}',
+            r = {'schema_version': 'v1.1', 'source': 'proxy', 'event_id': f'evt-{seq}', 'request_id': request_id.format(seq),
                  'timestamp_utc': f'2026-11-16T06:00:{seq:02d}Z', 'model_requested': 'gpt-6-luna',
                  'action': 'allow', 'input_tokens': 1, 'output_tokens': 2}
             if extra:
@@ -22616,10 +23626,297 @@ def gateway_evidence_key_self_test():
               'a truncated pack against a later signed head exits 4; a signed head inside the pack that names '
               'another hash exits 1', out + bad_out)
 
+        # 38j2 — the same later head against a pack whose unsigned manifest
+        # claims records it does not hold: the claim hides nothing.
+        claims_more = manifest_for(simple)
+        claims_more['events'] = claims_more['events'][:4]
+        code, out = cli(pack(simple[:4], claims_more, [attest(key_a, 1, 'initial')], heads=[head(key_a, 1, simple[4])]),
+                        *attested, '--allow-unsigned')
+        check('38j2', code == EXIT_COVERAGE_NOT_ESTABLISHED and 'OK:' not in out
+              and "COVERAGE signed head seq=4: a chain head signed by" in out
+              and 'but this pack holds the chain only up to seq=3' in out,
+              "a signed head after the pack's last record exits 4 also when the manifest claims to reach it", out)
+
+        # 38j3, 38j4 — signed heads against a pack whose records are all
+        # hash-only stubs: no full record names its chain, and the heads are
+        # judged all the same, under either kind of pin.
+        def stubs_of(records, **members):
+            """A pack of `records` as hash-only stubs, their hashes in the
+            manifest as they stand there."""
+            m = dict(manifest_for(records), schema_version='1.5', content=CONTENT_STRIPPED,
+                     removed_fields=list(STRIPPED_FIELDS),
+                     stubs=[dict(_EXCHANGE_SELFTEST_STUB, sequence=r['sequence_number']) for r in records], **members)
+            return [{k: r[k] for k in STUB_FIELDS} for r in records], m
+
+        other = dict(simple[4], event_hash='ab' * 32)
+        pins = {'pinned': ('--gateway-key', key_a[0].hex(), '--allow-unsigned'),
+                'attested': (*attested, '--allow-unsigned')}
+        got = {}
+        for what, options in pins.items():
+            given = [attest(key_a, 1, 'initial')] if what == 'attested' else None
+            for prefix in ('audit/proxy/', 'audit/chain_tnt_selftest_proxy_run_x/'):
+                recs, m = stubs_of([*simple[:4], other], prefix=prefix)
+                m['anchoring']['chains'][0]['chain'] = chain_for_prefix(prefix)
+                got[what, prefix] = cli(pack(recs, m, given, heads=[head(key_a, 1, simple[4])]), *options,
+                                        '--require-through', '4')
+        check('38j3', all(code == EXIT_FAIL and 'FAIL signed head seq=4: names head_event_hash' in out
+                          and 'hash-only stub there states abab' in out and 'is not in this pack' not in out
+                          and 'OK:' not in out for code, out in got.values()),
+              'a signed head that names another hash than the hash-only stub at its sequence fails the pack (exit 1), '
+              'also when every record of the pack is a stub', got)
+        got = {}
+        for what, options in pins.items():
+            given = [attest(key_a, 1, 'initial')] if what == 'attested' else None
+            whole, short = stubs_of(simple), stubs_of(simple[:3])
+            elsewhere = stubs_of(simple)
+            got[what] = (cli(pack(*whole, given, heads=[head(key_a, 1, simple[4])]), *options),
+                         cli(pack(*short, given, heads=[head(key_a, 1, simple[4])]), *options),
+                         cli(pack(*elsewhere, given, heads=[head(key_a, 1, other, chain_id='coverage')]), *options))
+        check('38j4', all(w[0] == EXIT_OK and 'names the event_hash the hash-only stub at that sequence states' in w[1]
+                          and 'SIGNED HEADS:' not in w[1]
+                          and s[0] == EXIT_COVERAGE_NOT_ESTABLISHED and 'OK:' not in s[1]
+                          and "seq=4, after this pack's last record seq=2" in s[1]
+                          and e[0] == EXIT_OK and 'names chain coverage, and this pack is of chain proxy; not judged'
+                          in e[1] for w, s, e in got.values())
+              and manifest_head_chain({'hash_version': 'v2', 'chain': {'chain_id': 's.x.proxy'}}) == ['s.x.proxy'],
+              "on a pack of hash-only stubs alone a signed head after the last one exits 4, a head that agrees with "
+              "its stub is reported and not counted, and a head of another chain is not judged", got)
+
+        # 38j5 — a window claims nothing after its last record.
+        window = manifest_for(simple[:4])
+        window['schema_version'] = '1.1'  # a local-chain pack may not claim a window
+        window.pop('evidence_class')
+        window['claim']['scope'] = CLAIM_INTERVAL
+        code, out = cli(pack(simple[:4], window, [attest(key_a, 1, 'initial')], heads=[head(key_a, 1, simple[4])]),
+                        *attested, '--allow-unsigned')
+        check('38j5', code == EXIT_OK and "NOTICE signed head seq=4: after this window's last record seq=3; not judged"
+              in out, "a signed head after the last record of a window is a notice, and is not judged", out)
+
+        # 38j6 — a head is counted only at a record that verified in full.
+        altered = [*simple[:4], dict(simple[4], model_requested='altered')]
+        broken, m = stubs_of(simple)
+        broken[4]['previous_hash'] = 'cd' * 32
+        got = [cli(pack(altered, manifest_for(simple), [attest(key_a, 1, 'initial')], heads=[head(key_a, 1, simple[4])]),
+                   *attested, '--allow-unsigned'),
+               cli(pack(broken, m, [attest(key_a, 1, 'initial')], heads=[head(key_a, 1, simple[4])]),
+                   *attested, '--allow-unsigned')]
+        check('38j6', all(code == EXIT_FAIL and 'SIGNED HEADS:' not in out
+                          and 'states, which was not verified in full (see above); not counted' in out
+                          for code, out in got),
+              'a signed head at a record or a hash-only stub that failed is not counted', got)
+
+        # 38j8 — a signature sealed after a lost key, checked only at the next
+        # boundary: the record did not verify, and no line says it did.
+        deferred = build([(None, None), (boundary(key_a, 1), key_a), (None, key_a),
+                          (seal(EVIDENCE_KEY_LOST, {'expected_fingerprint': fp(key_a[0]), 'found': 'missing',
+                                                    'found_fingerprint': None}), None),
+                          (None, key_x), (boundary(key_b, 2), key_b)])
+        code, out = cli(pack(deferred, manifest_for(deferred), heads=[head(key_a, 1, deferred[4])]),
+                        '--gateway-key', key_a[0].hex(), '--gateway-key', key_b[0].hex(), '--allow-unsigned')
+        check('38j8', code == EXIT_FAIL and 'record_sig of seq=4, sealed after the evidence key was lost, does not '
+              'verify' in out and 'SIGNED HEADS:' not in out
+              and 'NOTICE signed head seq=4: names the event_hash the record at that sequence states, which was not '
+              'verified in full (see above); not counted' in out,
+              'a signed head at a record whose signature fails only at the next key boundary is not counted', out)
+
+        # 38j9 — --require-through counts what is verified once the
+        # attestations were read.
+        between = build([(None, None), (boundary(key_a, 1), key_a), (seal(EVIDENCE_KEY_LOST, {
+            'expected_fingerprint': fp(key_a[0]), 'found': 'missing', 'found_fingerprint': None}), None),
+            (boundary(key_b, 2), key_b), (seal(EVIDENCE_KEY_LOST, {
+                'expected_fingerprint': fp(key_b[0]), 'found': 'missing', 'found_fingerprint': None}), None),
+            (boundary(key_x, 3, reason='attested', first_sequences={'proxy': 5}), key_x)])
+        code, out = cli(pack(between, manifest_for(between), [
+            attest(key_a, 1, 'initial'), attest(key_x, 3, 'acknowledged_loss', supersedes=fp(key_a[0]),
+                                                first={'proxy': 5})]),
+                        *attested, '--allow-unsigned', '--require-through', '5')
+        check('38j9', code == EXIT_FAIL and 'a key no attestation in this pack covers' in out
+              and 'COVERAGE: the pack reaches' not in out and 'verified only up to seq=2, before' in out,
+              'a pack with a record signed under a key no attestation covers reaches only the record before it', out)
+
+        # 38j20 — a key that comes back unacknowledged takes nothing from what it signed before.
+        back = build([(None, None), (boundary(key_a, 1), key_a), (seal(EVIDENCE_KEY_LOST, {
+            'expected_fingerprint': fp(key_a[0]), 'found': 'missing', 'found_fingerprint': None}), None),
+            (boundary(key_b, 2), key_b), (seal(EVIDENCE_KEY_LOST, {
+                'expected_fingerprint': fp(key_b[0]), 'found': 'missing', 'found_fingerprint': None}), None),
+            (boundary(key_a, 1), key_a)])
+        code, out = cli(pack(back, manifest_for(back), [attest(key_a, 1, 'initial'), attest(key_b, 2, 'initial')]),
+                        *attested, '--allow-unsigned', '--require-through', '5')
+        check('38j20', code == EXIT_FAIL and 'key replaced without acknowledgement' in out
+              and 'verified only up to seq=2, before' in out,
+              'a key that comes back without an acknowledgement leaves the records it signed before verified', out)
+
+        # 38j10 — a signed head and a pack that holds no records.
+        empty = dict(manifest_for(simple), events=[])
+        code, out = cli(pack([], empty, [attest(key_a, 1, 'initial')], heads=[head(key_a, 1, simple[4])]), *attested,
+                        '--allow-unsigned')
+        check('38j10', code == EXIT_COVERAGE_NOT_ESTABLISHED and 'last record seq=' not in out
+              and 'COVERAGE signed head seq=4' in out and 'past the end of this pack, which holds no audit records' in out
+              and 'its records may have been removed' in out,
+              'a signed head for a pack that claims its chain to the head and holds no records is coverage not '
+              'established, and no line names a last record', out)
+
+        # 38j13 — a signed head nested too deep to read.
+        nested = pack(simple, manifest_for(simple), [attest(key_a, 1, 'initial')], heads=[head(key_a, 1, simple[4])])
+        for f in (nested / 'records' / HEAD_SIGNATURES_DIR).iterdir():
+            f.write_text('[' * 200000, encoding='utf-8')
+        code, out = cli(nested, *attested, '--allow-unsigned')
+        check('38j13', code == EXIT_FAIL and 'is nested too deep to be read' in out and 'Traceback' not in out,
+              'a signed head too deeply nested to read is a named failure', out[-600:])
+
+        # 38j14 — a signed head the operating system does not let us read.
+        kept_calls = Path.read_bytes, Path.iterdir, Path.is_dir
+
+        def refused(path):
+            raise PermissionError(13, 'Permission denied')
+
+        Path.read_bytes = refused
+        try:
+            unread = load_head_signatures(nested / 'records')
+            Path.iterdir = refused
+            unread += load_head_signatures(nested / 'records')
+            Path.is_dir = refused
+            unread += load_head_signatures(nested / 'records')
+        finally:
+            Path.read_bytes, Path.iterdir, Path.is_dir = kept_calls
+        check('38j14', len(unread) == 3 and all(u[1] is None and u[2].startswith('cannot be read (') for u in unread)
+              and unread[1][0] == unread[2][0] == '',
+              'a signed head that cannot be opened, or a directory of them that cannot be listed, is a named failure',
+              unread)
+
+        # 38j16 — a signed head that is there and is not a file.
+        got = []
+        for put in (lambda d: (d / f'{4:020d}.json').symlink_to('gone.json'),
+                    lambda d: (d / f'{4:020d}.json').mkdir(),
+                    lambda d: (d / '4.json').mkdir(), lambda d: (d / '4.json').symlink_to('gone'),
+                    lambda d: (d / '.json').mkdir(),
+                    lambda d: (d.rmdir(), d.symlink_to('gone')), lambda d: (d.rmdir(), d.write_text('', encoding='utf-8'))):
+            there = pack(simple, manifest_for(simple))
+            (there / 'records' / HEAD_SIGNATURES_DIR).mkdir(exist_ok=True)
+            put(there / 'records' / HEAD_SIGNATURES_DIR)
+            got.append(cli(there, '--allow-unsigned'))
+        check('38j16', all(code == EXIT_FAIL and 'FAIL signed head' in out and ('cannot be read (' in out
+                                                                                or 'head-signatures/4.json' in out)
+                           and 'OK:' not in out for code, out in got),
+              'a signed head, or the directory of them, that is a link to nothing or not what its name says is a named '
+              'failure, never read as absent', got)
+
+        # 38j11 — a head that differs at a record that failed says both, and
+        # one at a record that states no hash is not compared.
+        got = [cli(pack(altered, manifest_for(simple), [attest(key_a, 1, 'initial')],
+                        heads=[head(key_a, 1, simple[4], head_event_hash='ab' * 32)]), *attested, '--allow-unsigned'),
+               cli(pack([*simple[:4], dict(simple[4], event_hash=None)], manifest_for(simple),
+                        [attest(key_a, 1, 'initial')], heads=[head(key_a, 1, simple[4])]), *attested, '--allow-unsigned')]
+        check('38j11', all(g[0] == EXIT_FAIL for g in got)
+              and 'contradicts the pack; the record was not verified in full (see above)' in got[0][1]
+              and 'NOTICE signed head seq=4: the record at that sequence states no event_hash; its hash was not compared'
+              in got[1][1] and 'has None' not in got[1][1],
+              'a signed head that differs from a record that failed is said to be compared with what it states', got)
+
+        # 38j12 — a full record of another chain does not take the pack away
+        # from the chain its manifest names.
+        listed = stubs_of(simple[:3])[1]
+        listed['stubs'] = listed['stubs'][1:]
+        strange = dict(simple[0], source='shadow_browser', request_id='00000000-0000-4000-8000-000000000001')
+        strange['event_hash'] = recompute_event_hash(strange, 0, strange['previous_hash'])
+        shown = [strange, *stubs_of(simple[:3])[0][1:]]
+        shown[1]['previous_hash'] = strange['event_hash']
+        listed['events'][0].update(stored_event_hash=strange['event_hash'], recomputed_event_hash=strange['event_hash'])
+        code, out = cli(pack(shown, listed, heads=[head(key_a, 1, simple[4])]), '--gateway-key', key_a[0].hex(),
+                        '--allow-unsigned')
+        of_run = dict(listed, prefix='audit/chain_tnt_selftest_proxy_run_x/', anchoring=dict(listed['anchoring'], chains=[
+            dict(listed['anchoring']['chains'][0], chain='chain_tnt_selftest_proxy_run_x')]))
+        run_code, run_out = cli(pack(shown, of_run, heads=[head(key_a, 1, simple[4])]), '--gateway-key', key_a[0].hex(),
+                                '--allow-unsigned')
+        check('38j12', all(c == EXIT_COVERAGE_NOT_ESTABLISHED and 'COVERAGE signed head seq=4' in o
+                           and 'not judged' not in o for c, o in ((code, out), (run_code, run_out))),
+              "a signed head of the manifest's chain, or beside stubs whose manifest names none, is judged also when a "
+              "full record names another chain", out + run_out)
+
+        # 38j17 — a record that failed before its hash was checked names its chain.
+        other = dict(simple[4], source='shadow_browser', schema_version='v2')
+        given = head(key_a, 1, dict(other, schema_version='v1'), chain_id='shadow', head_event_hash='e' * 64)
+        code, out = cli(pack([*simple[:4], other], manifest_for(simple), heads=[given]), '--gateway-key', key_a[0].hex(),
+                        '--allow-unsigned')
+        recs, m = stubs_of(simple)
+        m['stubs'].pop()
+        root = pack([*recs[:4], other], m, heads=[given])
+        (root / 'records' / record_file_name(4)).write_text(json.dumps(dict(other, sequence_number=7)), encoding='utf-8')
+        moved = cli(root, '--gateway-key', key_a[0].hex(), '--allow-unsigned')
+        check('38j17', code == EXIT_FAIL and 'not judged' not in out and 'FAIL signed head seq=4' in out
+              and 'was not verified in full (see above)' in out
+              and moved[0] == EXIT_FAIL and 'FAIL seq=4: the record says sequence_number 7' in moved[1]
+              and 'names chain shadow, and this pack is of chain proxy; not judged' in moved[1],
+              'a signed head of the chain a failed record names is compared with the hash that record states; a record '
+              'that states another sequence names no chain', out + moved[1])
+
+        # 38j18 — an entry of head-signatures/ that is no head and cannot be looked up.
+        root = pack(simple, manifest_for(simple), heads=[head(key_a, 1, simple[4])])
+        (root / 'records' / HEAD_SIGNATURES_DIR / 'notes').symlink_to('n' * 300)
+        (root / 'records' / 'notes').symlink_to('n' * 300)
+        code, out = cli(root, '--gateway-key', key_a[0].hex(), '--allow-unsigned')
+        check('38j18', code == EXIT_OK and 'SIGNED HEADS: 1 verified' in out,
+              'an entry beside the heads or the records that is neither and cannot be looked up is left alone', out)
+
+        # 38j19 — full records at the flat prefix, and a head that names that chain.
+        flat = manifest_for(simple[:3])
+        flat = dict(flat, prefix='audit/', anchoring=dict(flat['anchoring'], chains=[
+            dict(flat['anchoring']['chains'][0], chain=LEGACY_FLAT_CHAIN)]))
+        code, out = cli(pack(simple[:3], flat, heads=[head(key_a, 1, simple[4], chain_id=LEGACY_FLAT_CHAIN)]),
+                        '--gateway-key', key_a[0].hex(), '--allow-unsigned')
+        other = cli(pack(simple[:3], flat, heads=[head(key_a, 1, simple[4], chain_id='shadow')]),
+                    '--gateway-key', key_a[0].hex(), '--allow-unsigned')
+        none = cli(pack([], dict(flat, events=[]), heads=[head(key_a, 1, simple[4], chain_id='shadow')]),
+                   '--gateway-key', key_a[0].hex(), '--allow-unsigned')
+        stripped = dict(flat, events=flat['events'][:1], schema_version='1.5', content=CONTENT_STRIPPED,
+                        removed_fields=list(STRIPPED_FIELDS), stubs=[dict(_EXCHANGE_SELFTEST_STUB, sequence=0)])
+        gone = cli(pack([], stripped, heads=[head(key_a, 1, simple[4], chain_id='shadow')]),
+                   '--gateway-key', key_a[0].hex(), '--allow-unsigned')
+        check('38j19', gone[0] == EXIT_FAIL and 'COVERAGE signed head' not in gone[1]
+              and 'names chain shadow, and this pack is of chain legacy-flat; not judged' in gone[1] and code == EXIT_COVERAGE_NOT_ESTABLISHED and 'COVERAGE signed head seq=4' in out
+              and 'not judged' not in out and other[0] == EXIT_OK
+              and 'names chain shadow, and this pack is of chain legacy-flat, proxy; not judged' in other[1]
+              and none[0] == EXIT_COVERAGE_NOT_ESTABLISHED and 'COVERAGE signed head' not in none[1]
+              and 'names chain shadow, and this pack is of chain legacy-flat; not judged' in none[1],
+              "a signed head of the chain the manifest's prefix names is judged also when the full records name another",
+              (out, gone))
+
+        # 38j7 — the same heads beside records given as one file.
+        got = []
+        for records, given in ((simple[:4], head(key_a, 1, simple[4])),
+                               (simple, head(key_a, 1, simple[3], head_event_hash=simple[4]['event_hash']))):
+            root = pack(records, manifest_for(records), [attest(key_a, 1, 'initial')], heads=[given])
+            one_file = root / 'records' / 'records.jsonl'
+            one_file.write_text('\n'.join(json.dumps(r) for r in records) + '\n', encoding='utf-8')
+            got.append(cli(root, '--records', str(one_file), *attested, '--allow-unsigned'))
+            # A link to the records file elsewhere.
+            (root / 'elsewhere').mkdir()
+            (root / 'elsewhere' / 'records.jsonl').symlink_to(one_file)
+            got.append(cli(root, '--records', str(root / 'elsewhere' / 'records.jsonl'), *attested, '--allow-unsigned'))
+        got = [*got[::2], *got[1::2]]
+        check('38j7', [g[0] for g in got] == [EXIT_COVERAGE_NOT_ESTABLISHED, EXIT_FAIL] * 2
+              and 'COVERAGE signed head seq=4' in got[2][1] and 'FAIL signed head seq=3' in got[3][1]
+              and 'COVERAGE signed head seq=4' in got[0][1] and 'FAIL signed head seq=3' in got[1][1]
+              and load_head_signatures(signed_heads_root(None)) == [],
+              'signed heads are read beside a records file as they are in a records directory, and not from a bucket',
+              got)
+
         # 38k — the manifest re-signed by a key no attestation covers.
         code, out = cli(pack(simple, manifest_for(simple, key_x), [attest(key_a, 1, 'initial')]), *attested)
         check('38k', code == EXIT_FAIL and 'covered by no attestation' in out,
               'a manifest re-signed by an unattested key exits 1', out)
+
+        # 38j15 — the records of a key that took over without a rotation or an
+        # acknowledgement are not verified.
+        taken = build([(None, None), (boundary(key_a, 1), key_a), (seal(EVIDENCE_KEY_LOST, {
+            'expected_fingerprint': fp(key_a[0]), 'found': 'missing', 'found_fingerprint': None}), None),
+            (boundary(key_b, 2), key_b)])
+        code, out = cli(pack(taken, manifest_for(taken), [attest(key_a, 1, 'initial'), attest(key_b, 2, 'initial')]),
+                        *attested, '--allow-unsigned', '--require-through', '3')
+        check('38j15', code == EXIT_FAIL and 'FAIL seq=3: key replaced without acknowledgement' in out
+              and 'COVERAGE: the pack reaches' not in out and 'verified only up to seq=2, before' in out
+              and out.count('credited') == 1,
+              'a pack reaches only the record before one whose key took over without a rotation or an acknowledgement', out)
 
         # 38l — a rotation A -> B: the old key signs the statement and the
         # seal, the new key's boundary follows.
@@ -22644,6 +23941,99 @@ def gateway_evidence_key_self_test():
               and silent_code == EXIT_FAIL and 'key replaced without acknowledgement' in silent_out,
               'a rotation chain exits 0 with both keys credited; a rotation statement the old key did not sign, or a '
               'new key with no rotation seal, exits 1', out + bad_out + silent_out)
+
+        # 38l2 — the last record is a hash-only stub: a head there signed by the
+        # key that was replaced fails, as at a full record.
+        ids = build(rotation_steps, request_id='00000000-0000-4000-8000-{:012d}')
+        m = dict(manifest_for(ids), schema_version='1.5', content=CONTENT_STRIPPED,
+                 removed_fields=list(STRIPPED_FIELDS), stubs=[dict(_EXCHANGE_SELFTEST_STUB, sequence=6)])
+        both = ('--gateway-key', key_a[0].hex(), '--gateway-key', key_b[0].hex(), '--allow-unsigned')
+        got = [cli(pack([*ids[:6], {k: ids[6][k] for k in STUB_FIELDS}], m, heads=[head(key, n, ids[6])]), *both)
+               for key, n in ((key_a, 1), (key_b, 2))]
+        got.append(cli(pack([*ids[:6], dict({k: ids[6][k] for k in STUB_FIELDS}, previous_hash='ab' * 32)], m,
+                            heads=[head(key_a, 1, ids[6])]), *both))
+        check('38l2', [g[0] for g in got] == [EXIT_FAIL, EXIT_OK, EXIT_FAIL]
+              and 'replaced it before that sequence; the stub was not verified in full (see above)' in got[2][1]
+              and 'not verified in full' not in got[0][1]
+              and f'signed by {fp(key_a[0])}, but another key replaced it before that sequence' in got[0][1]
+              and 'names the event_hash the hash-only stub at that sequence states' in got[1][1],
+              'a signed head at a hash-only stub, signed by a key a rotation had replaced, exits 1', got)
+
+        # 38l3 — the same rotation with records withheld: a change of key may be
+        # in a stub, so only what the records in full show fails a head there.
+        def with_stubs(at, key, n, seq):
+            held = [{k: r[k] for k in STUB_FIELDS} if r['sequence_number'] in at else r for r in ids]
+            listed = dict(m, stubs=[dict(_EXCHANGE_SELFTEST_STUB, sequence=q) for q in at])
+            return cli(pack(held, listed, heads=[head(key, n, ids[seq])]), *both)
+
+        hidden = [with_stubs(range(2, 7), key, n, 6) for key, n in ((key_a, 1), (key_b, 2))]
+        early = with_stubs((2,), key_b, 2, 2)
+        # The key that took over is lost before the stub: the one it replaced
+        # still fails there. A key that only started again was not replaced.
+        lost = [(seal(EVIDENCE_KEY_LOST, {'expected_fingerprint': fp(key[0]), 'found': 'missing',
+                                          'found_fingerprint': None}), None) for key in (key_b, key_a)]
+        after_loss = []
+        for steps in ([*rotation_steps[:6], lost[0], (None, None)],
+                      [*rotation_steps[:3], (boundary(key_a, 1), key_a), lost[1], (None, None)]):
+            made = build(steps, request_id='00000000-0000-4000-8000-{:012d}')
+            end = len(made) - 1
+            listed = dict(manifest_for(made), schema_version='1.5', content=CONTENT_STRIPPED,
+                          removed_fields=list(STRIPPED_FIELDS), stubs=[dict(_EXCHANGE_SELFTEST_STUB, sequence=end)])
+            after_loss.append(cli(pack([*made[:end], {k: made[end][k] for k in STUB_FIELDS}], listed,
+                                       heads=[head(key_a, 1, made[end])]), *both))
+        # A loss and the rekey after it in full, the records after them as stubs.
+        made = build([(None, None), (boundary(key_a, 1), key_a), lost[1],
+                      (seal(EVIDENCE_KEY_REKEYED, {'lost_fingerprint': fp(key_a[0]), 'new_fingerprint': fp(key_b[0]),
+                                                   'new_key_seq': 2, 'reason': 'volume replaced'}), key_b),
+                      (boundary(key_b, 2), key_b), (None, key_b)], request_id='00000000-0000-4000-8000-{:012d}')
+        listed = dict(manifest_for(made), schema_version='1.5', content=CONTENT_STRIPPED,
+                      removed_fields=list(STRIPPED_FIELDS), stubs=[dict(_EXCHANGE_SELFTEST_STUB, sequence=q) for q in (4, 5)])
+        stated = [attest(key_a, 1, 'initial'), attest(key_b, 2, 'acknowledged_loss', supersedes=fp(key_a[0]),
+                                                      first={'proxy': 4}, issued='2026-11-17T09:30:00Z')]
+        for at in ((4, 5), (1, 4, 5)):
+            listed = dict(listed, stubs=[dict(_EXCHANGE_SELFTEST_STUB, sequence=q) for q in at])
+            held = [{k: r[k] for k in STUB_FIELDS} if r['sequence_number'] in at else r for r in made]
+            after_loss.append(cli(pack(held, listed, stated, heads=[head(key_a, 1, made[5])]), *both))
+        # The rotation in full, both keys' own first records as stubs.
+        after_loss.append(with_stubs((1, 4, 5, 6), key_a, 1, 6))
+        # The first key started again after the other one, and was then lost.
+        again = build([*rotation_steps[:5], (boundary(key_a, 1), key_a), lost[1], (None, None)],
+                      request_id='00000000-0000-4000-8000-{:012d}')
+        listed = dict(manifest_for(again), schema_version='1.5', content=CONTENT_STRIPPED,
+                      removed_fields=list(STRIPPED_FIELDS), stubs=[dict(_EXCHANGE_SELFTEST_STUB, sequence=7)])
+        # Or it started again after the stub: its head of the earlier record.
+        back = build([*rotation_steps[:5], (None, key_b), (boundary(key_a, 1), key_a), (None, key_a)])
+        listed_back = dict(manifest_for(back), schema_version='1.5', content=CONTENT_STRIPPED,
+                           removed_fields=list(STRIPPED_FIELDS), stubs=[dict(_EXCHANGE_SELFTEST_STUB, sequence=5)])
+        returned = cli(pack([*back[:5], {k: back[5][k] for k in STUB_FIELDS}, *back[6:]], listed_back,
+                            heads=[head(key_a, 1, back[5])]), *both)
+        # A rotation back to the first key in full, that key's new start as a stub.
+        turned = build([*rotation_steps[:5], (seal(EVIDENCE_KEY_ROTATED, rotation(key_b, key_a, 1)), key_b),
+                        (boundary(key_a, 1), key_a), (None, key_a)])
+        listed_turned = dict(listed_back, **{k: manifest_for(turned)[k] for k in ('events', 'to_sequence')},
+                             stubs=[dict(_EXCHANGE_SELFTEST_STUB, sequence=q) for q in (6, 7)])
+        rotated_back = cli(pack([*turned[:6], *({k: r[k] for k in STUB_FIELDS} for r in turned[6:])], listed_turned,
+                                heads=[head(key_a, 1, turned[7])]), *both)
+        restarted = cli(pack([*again[:7], {k: again[7][k] for k in STUB_FIELDS}], listed,
+                             heads=[head(key_a, 1, again[7])]), *both)
+        changed = [*ids[:6], dict(ids[6], model_requested='another')]
+        failed = cli(pack(changed, manifest_for(ids), heads=[head(key_a, 1, ids[6])]), *both)
+        check('38l3', all(c == EXIT_OK and 'NOTICE signed head seq=6: names the event_hash the hash-only stub' in o
+                          and 'not counted' in o and 'key in force' not in o for c, o in hidden)
+              and [g[0] for g in after_loss] == [EXIT_FAIL, EXIT_OK, *[EXIT_FAIL] * 3]
+              and all(f'signed head seq=5: signed by {fp(key_a[0])}, but another key replaced it before that sequence'
+                      in o and 'key in force' not in o for _, o in after_loss[2:4])
+              and f'signed by {fp(key_a[0])}, but another key replaced it before that sequence' in after_loss[4][1]
+              and 'but another key replaced it' not in restarted[1] and 'NOTICE signed head seq=7' in restarted[1]
+              and 'NOTICE signed head seq=5' in returned[1] and 'FAIL signed head' not in returned[1]
+              and 'NOTICE signed head seq=7' in rotated_back[1] and 'FAIL' not in rotated_back[1]
+              and 'but another key replaced it before that sequence' in after_loss[0][1]
+              and early[0] == EXIT_OK and 'NOTICE signed head seq=2: names the event_hash the hash-only' in early[1]
+              and failed[0] == EXIT_FAIL
+              and f'is {fp(key_b[0])}; the record was not verified in full (see above)' in failed[1],
+              'a signed head at a hash-only stub passes under either key when the records that changed the key are stubs '
+              'too, and under the later key at a stub before the change; under a key that was replaced it fails also when the '
+              'later key is lost', (hidden, early, failed, after_loss, restarted, returned))
 
         # 38m — an acknowledged rekey. Key A is lost at seq=3; records go on
         # unsigned; the rekey (signed by B) and B's boundary follow; B stops
@@ -22692,7 +24082,10 @@ def gateway_evidence_key_self_test():
         late = [attest(key_a, 1, 'initial'),
                 attest(key_b, 2, 'acknowledged_loss', supersedes=fp(key_a[0]), first={'proxy': 99})]
         code, out = cli(pack(early, manifest_for(early), late), *attested)
-        check('38o', code == EXIT_UNSIGNED and 'NOT ATTESTED: 3 record(s) seq=1..3' in out
+        elsewhere = [late[0], attest(key_b, 2, 'acknowledged_loss', supersedes=fp(key_a[0]), first={'shadow': 1})]
+        _, none = cli(pack(early, manifest_for(early), elsewhere, heads=[head(key_b, 2, early[3])]), *attested)
+        check('38o', f'NOT ATTESTED: signed head seq=3 by {fp(key_b[0])} on chain proxy, which its acknowledged_loss '
+              'attestation does not cover' in none and 'below the first' not in none and code == EXIT_UNSIGNED and 'NOT ATTESTED: 3 record(s) seq=1..3' in out
               and 'credited' not in out and 'KEY DISCONTINUITY at seq 99' in out,
               'records signed by a new key below its first_sequences are reported as not attested and do not make '
               'the pack pass (exit 3, unsigned manifest)', out)
@@ -23530,6 +24923,1086 @@ def restored_backup_self_test():
     return ok
 
 
+def chain_end_self_test():
+    """The closing entry in a pack: a pack that reaches it passes, one that
+    ends before it exits 4 and is told how many records it does not hold, one
+    that holds more exits 4, an entry of another chain or with another last
+    hash fails, and one that cannot be read is exit 2. The last hash is
+    compared with the record's, and a manifest that states another one fails.
+    Each line says what the entry states, never what a gateway did. And a pack
+    of one window that starts inside its chain verifies, with a notice; a pack
+    that claims its chain to the head does not."""
+    import subprocess
+    import tempfile
+    ok = True
+
+    def check(label, passed, what, detail=''):
+        nonlocal ok
+        if passed:
+            print(f'SELF-TEST assertion {label} PASS: {what}')
+        else:
+            print(f'SELF-TEST assertion {label} FAIL: {what} {detail}', file=sys.stderr)
+            ok = False
+
+    records = []
+    for seq in range(5):
+        record = {'schema_version': 'v1', 'sequence_number': seq, 'timestamp_utc': f'2026-01-01T00:00:0{seq}+00:00',
+                  'event_id': f'evt-{seq}', 'request_id': f'req-{seq}', 'model_requested': 'gpt-4.1-mini',
+                  'action': 'allow', 'input_tokens': 11, 'output_tokens': 7, 'total_tokens': 18,
+                  'cache_creation_input_tokens': None, 'cache_read_input_tokens': None, 'cached_input_tokens': None,
+                  'reasoning_tokens': None, 'estimated_cost_usd': 0.000123, 'policy_reason': None,
+                  'previous_hash': records[-1]['event_hash'] if records else genesis_hash()}
+        record['event_hash'] = recompute_event_hash(record, seq, record['previous_hash'])
+        records.append(record)
+
+    def closing(final=5, last=4, chain='proxy', **override):
+        return dict({'schema': CHAIN_FINALIZATION_SCHEMA, 'chain_name': chain, 'final_next_sequence': final,
+                     'finalized_at_utc': '2026-01-01T00:01:00Z',
+                     'final_event_hash': None if last is None else records[last]['event_hash']}, **override)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        packs = [0]
+
+        def cli(recs, entry=None, scope=CLAIM_INTERVAL, edit=None, prefix='audit/proxy/', manifest=None):
+            """The verifier over a pack of `recs`, its closing entry `entry`
+            (or a function that makes what stands at its path), with `edit`
+            applied to the manifest's events and `manifest` over its members."""
+            packs[0] += 1
+            root = Path(tmp) / f'pack{packs[0]}'
+            (root / 'records').mkdir(parents=True)
+            for r in recs:
+                (root / 'records' / record_file_name(r['sequence_number'])).write_bytes(json.dumps(r).encode('utf-8'))
+            lo, hi = recs[0]['sequence_number'], recs[-1]['sequence_number']
+            m = {'schema_version': '1.1', 'hash_version': 'v1', 'hash_algorithm': 'SHA-256', 'prefix': prefix,
+                 'bucket': 's3://self-test', 'window': 'A', 'signing_deferred': True,
+                 'from_sequence': lo, 'to_sequence': hi,
+                 'claim': {'scope': scope, 'from_sequence': lo, 'to_sequence': hi},
+                 'anchoring': {'state': 'unanchored', 'chains': [{
+                     'chain': 'proxy', 'reason': 'no_anchors_found', 'anchored_through_seq': None,
+                     'unanchored_tail': {'from_seq': lo, 'to_seq': hi}, 'anchors': [], 'seals': []}]},
+                 'events': [{'sequence': r['sequence_number'], 'event_id': r['event_id'],
+                             'stored_event_hash': r['event_hash'], 'recomputed_event_hash': r['event_hash']}
+                            for r in recs]}
+            m.update(manifest or {})
+            if edit is not None:
+                edit(m['events'])
+            (root / 'manifest.json').write_text(json.dumps(m), encoding='utf-8')
+            if entry is not None:
+                if callable(entry):
+                    entry(root / CHAIN_FINALIZED_FILE)
+                else:
+                    text = entry if isinstance(entry, str) else json.dumps(entry)
+                    (root / CHAIN_FINALIZED_FILE).write_text(text, encoding='utf-8')
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                  str(root / 'manifest.json'), '--records', str(root / 'records'), '--allow-unsigned'],
+                                 capture_output=True, text=True)
+            return run.returncode, run.stdout + run.stderr
+
+        code, out = cli(records, closing())
+        check('51a', code == EXIT_OK and 'CHAIN END: the closing entry in this pack states 5 record(s) for chain '
+              'proxy, and the pack ends at seq=4, with the hash the entry names. No signature covers' in out
+              and 'chain-finalization-v1' in VERIFIER_CAPABILITIES,
+              "a pack that reaches its chain's closing entry verifies and says so", out[-600:])
+        code, out = cli(records)
+        check('51b', code == EXIT_OK and 'CHAIN END' not in out and 'MISSING' not in out,
+              "a pack with no closing entry verifies as before, and nothing is said of the chain's end", out[-600:])
+
+        code, out = cli(records[:3], closing())
+        check('51c', code == EXIT_COVERAGE_NOT_ESTABLISHED
+              and 'states 5 record(s) for chain proxy, and the pack ends at seq=2. 2 record(s) the entry counts are '
+              'not in this pack, seq=3..4.' in out and 'OK:' not in out,
+              "a pack that ends before its closing entry exits 4 and names the records it does not hold", out[-600:])
+        code, out = cli(records, closing(final=2 ** 64 - 1))
+        check('51q', code == EXIT_COVERAGE_NOT_ESTABLISHED and f'seq=5..{2 ** 64 - 2}. No signature' in out,
+              "the largest count an entry can hold is compared like any other", out[-600:])
+        code, out = cli(records, closing(final=4, last=3))
+        window = cli(records[3:], closing(final=1, last=0))
+        nothing = {k: v for k, v in closing(final=0).items() if k != 'final_event_hash'}
+        zero = cli(records, nothing)
+        check('51d', code == EXIT_COVERAGE_NOT_ESTABLISHED and 'holds 1 record(s) after them' in out
+              and 'OK:' not in out and window[0] == EXIT_COVERAGE_NOT_ESTABLISHED
+              and 'holds 2 record(s) after them' in window[1] and zero[0] == EXIT_COVERAGE_NOT_ESTABLISHED
+              and 'states 0 record(s)' in zero[1] and 'holds 5 record(s) after them' in zero[1],
+              "a pack with records after the closing entry exits 4, and only the records it holds are counted",
+              (out[-600:], window, zero))
+
+        # A pack without audit records may hold others, so the line says which it lacks.
+        empty = Path(tmp) / 'empty'
+        empty.mkdir()
+        (empty / CHAIN_FINALIZED_FILE).write_text(json.dumps(nothing), encoding='utf-8')
+        import contextlib
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            ended = check_chain_end({'prefix': 'audit/proxy/'}, empty, set(), {})
+        check('51x', ended == (PASSED, 0) and 'states 0 record(s)' in said.getvalue()
+              and 'and the pack holds no audit records. No signature covers the entry.' in said.getvalue(),
+              "the closing entry of a chain without records agrees with a pack that holds no audit records", said.getvalue())
+
+        failing = {'another chain': closing(chain='admin'), 'another last hash': closing(last=2)}
+        got = {what: cli(records, entry) for what, entry in failing.items()}
+        nameless = {k: v for k, v in closing().items() if k != 'chain_name'}
+        got['no chain, in a pack whose prefix names none'] = cli(records, nameless, prefix='other/')
+        got['another chain, and more records'] = cli(records[:3], closing(chain='admin'))
+        check('51e', all(code == EXIT_FAIL and 'FAIL chain end:' in out and 'OK:' not in out
+                         and 'RECORDS MISSING' not in out for code, out in got.values()),
+              "a closing entry of another chain, or with another last hash, fails (exit 1)", got)
+        unreadable = ['{', '[]', closing(schema='meilynx.chain-finalization.v9'), closing(final=-1),
+                      closing(final_event_hash='AB' * 32), closing(final=2 ** 64), '[' * 200000,
+                      closing(final='5'), closing(final=True), closing(final=None), closing(final=5.0)]
+        got = [cli(records, entry) for entry in unreadable]
+        check('51f', all(code == EXIT_CANNOT_EVALUATE and 'OK:' not in out for code, out in got),
+              "a closing entry this verifier cannot read is exit 2, never a pass", got)
+
+        code, out = cli(records[2:], closing())
+        check('51g', code == EXIT_OK and 'NOTICE seq=2: this pack starts here' in out and 'CHAIN END' in out,
+              "a pack of one window that starts inside its chain verifies, with a notice that its first link was "
+              "not checked", out[-600:])
+        code, out = cli(records[2:], scope=CLAIM_CHAIN_TO_HEAD)
+        check('51h', code != EXIT_OK and 'OK:' not in out,
+              "a pack that claims its chain to the head and starts inside it does not pass", out[-600:])
+        altered = [dict(r) for r in records[2:]]
+        altered[0]['input_tokens'] = 12
+        gone = [records[2], records[4]]
+        got = [cli(altered), cli(gone)]
+        check('51i', all(code == EXIT_FAIL for code, _ in got),
+              "the first record of a window is still checked against its own hash, and a record missing inside the "
+              "window fails", got)
+
+        def says(value, at=-1):
+            return lambda events: events[at].update(stored_event_hash=value)
+
+        def says_nothing(events):
+            for e in events:
+                del e['stored_event_hash']
+
+        def stored(value):
+            """An edit that writes `value` where the record of sequence 4 is."""
+            def write(events):
+                path = Path(tmp) / f'pack{packs[0]}' / 'records' / record_file_name(4)
+                if value is None:
+                    path.unlink()
+                elif value == 'a segment':
+                    path.unlink()
+                    (path.parent / f'{4:020d}-{4:020d}.seg').write_bytes(b'not a segment')
+                else:
+                    path.write_text(value, encoding='utf-8')
+            return write
+
+        unread = {'not JSON': '{"sequence_number": 4,', 'not an object': '[4]', 'a segment that does not open': 'a segment',
+                  'another sequence': json.dumps(dict(records[4], sequence_number=9))}
+        got = {what: cli(records, closing(), edit=stored(value)) for what, value in unread.items()}
+        absent = cli(records, closing(), edit=stored(None))
+        check('51s', all(code == EXIT_FAIL and 'CANNOT EVALUATE chain end: the record at seq=4' in out
+                         and 'MISSING' not in out and 'not in this pack' not in out
+                         and 'COVERAGE NOT ESTABLISHED' not in out for code, out in got.values())
+              and absent[0] == EXIT_FAIL and 'the pack ends at seq=3. 1 record(s) the entry counts are not in this '
+              'pack, seq=4.' in absent[1] and 'its last record is seq=3' in absent[1],
+              "a last record that is in the pack and cannot be read is not reported missing: it does not parse, is "
+              "not an object, is in a segment that does not open or states another sequence; one that is not in the "
+              "pack is",
+              (got, absent))
+        code, out = cli(records, closing(), manifest={'hash_version': 'v9'})
+        wrong = cli(records, closing(chain='admin'), manifest={'hash_version': 'v9'})
+        check('51t', code == EXIT_CANNOT_EVALUATE and 'CANNOT EVALUATE chain end: this verifier did not read' in out
+              and 'MISSING' not in out and 'holds none' not in out and wrong[0] == EXIT_FAIL
+              and 'FAIL chain end:' in wrong[1],
+              "a pack whose hash_version this verifier does not support is not said to miss the records its closing "
+              "entry counts (exit 2); an entry of another chain still fails it", (code, out, wrong))
+        # 51w — nor is the file that holds its records judged.
+        root = Path(tmp) / f'pack{packs[0] - 1}'
+        twice = root / 'records.json'
+        twice.write_text('{"records": %s, "records": %s}' % ((json.dumps(records),) * 2), encoding='utf-8')
+        runs = []
+        for version in ('v9', 'v1'):
+            told = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
+            (root / 'manifest.json').write_text(json.dumps(dict(told, hash_version=version)), encoding='utf-8')
+            runs.append(subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                        str(root / 'manifest.json'), '--records', str(twice), '--allow-unsigned'],
+                                       capture_output=True, text=True))
+        # Nor opened: JSON nested too deeply to read is a named error only for a version it supports.
+        twice.write_text('[' * 200000, encoding='utf-8')
+        for version, path in (('v9', twice), ('v1', twice), ('v9', root / 'none.json')):
+            told = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
+            (root / 'manifest.json').write_text(json.dumps(dict(told, hash_version=version)), encoding='utf-8')
+            runs.append(subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                        str(root / 'manifest.json'), '--records', str(path), '--allow-unsigned'],
+                                       capture_output=True, text=True))
+        # Nor does a directory it may not enter end in a Python error.
+        shut = root / 'shut'
+        shut.mkdir()
+        (shut / 'records.json').write_text('[]', encoding='utf-8')
+        shut.chmod(0)
+        closed = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest', str(root / 'manifest.json'),
+                                 '--records', str(shut / 'records.json'), '--allow-unsigned'], capture_output=True, text=True)
+        # Nor a manifest or a witness file inside it.
+        (root / 'manifest.json').write_text(json.dumps(dict(told, hash_version='v1')), encoding='utf-8')
+        sealed = [subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest', str(m), '--records',
+                                  str(root / 'records'), '--allow-unsigned', *more], capture_output=True, text=True)
+                  for m, more in ((shut / 'manifest.json', ()), (root / 'manifest.json', ('--witness', str(shut / 'w'))))]
+        # A record's name that is a link to itself is not a record that is missing.
+        looped = []
+        for name in (f'{4:020d}.bin', f'{3:020d}-{5:020d}.seg', None):
+            loops = root / f'loops-{name}'
+            loops.mkdir()
+            if name is not None:
+                (loops / name).symlink_to(name)
+            try:
+                local_fetcher(loops)(4)
+            except OSError as exc:
+                looped.append(isinstance(exc, FileNotFoundError))
+        # Nor when another name of its sequence is a link to nothing.
+        for gone, loop in ((f'{4:020d}.json', f'{4:020d}.bin'), (f'{4:020d}.bin', f'{3:020d}-{5:020d}.seg')):
+            loops = root / f'both-{gone}'
+            loops.mkdir()
+            (loops / gone).symlink_to('nothing')
+            (loops / loop).symlink_to(loop)
+            try:
+                local_fetcher(loops)(4)
+            except OSError as exc:
+                looped.append(isinstance(exc, FileNotFoundError))
+        # A link below a file leads to nothing, and a name no chain object has says nothing.
+        (root / 'a-file').write_text('', encoding='utf-8')
+        for name, target in ((f'{4:020d}.json', root / 'a-file' / 'child'), (f'{4:020d}.seg', f'{4:020d}.seg'),
+                             (f'{3:020d}-{5:020d}.bin', f'{3:020d}-{5:020d}.bin'), ('\u0660' * 19 + '\u0664.bin', 'gone')):
+            (root / f'below-{name}').mkdir()
+            (root / f'below-{name}' / name).symlink_to(target)
+            try:
+                local_fetcher(root / f'below-{name}')(4)
+            except OSError as exc:
+                looped.append(isinstance(exc, FileNotFoundError))
+        # A directory holds no record, nor does a chain object that is not a file.
+        for name, made in ((f'{4:020d}.json', None), (f'{3:020d}-{5:020d}.seg', None), (f'{4:020d}.bin', '/dev/null')):
+            (root / f'odd-{name}').mkdir()
+            odd = root / f'odd-{name}' / name
+            odd.symlink_to(made) if made else odd.mkdir()
+            try:
+                looped.append(local_fetcher(odd.parent)(4))
+            except OSError as exc:
+                looped.append(isinstance(exc, FileNotFoundError))
+        # Nor does a records file hold a record at the whole part of a fraction.
+        (root / 'fraction.jsonl').write_text('{"sequence_number": 4.5}\n', encoding='utf-8')
+        try:
+            local_fetcher(root / 'fraction.jsonl')(4)
+        except OSError as exc:
+            looped.append(isinstance(exc, FileNotFoundError))
+        # A closing entry that cannot be looked for is not a chain that is open.
+        far = root / ('d' * 300)
+        not_looked_for = (check_chain_end({}, far, set(), {}), beside(far / 'manifest.json', CHAIN_FINALIZED_FILE),
+                          check_chain_end({}, root / 'none', set(), {}))
+        # A closing entry is found beside the manifest a link leads to.
+        (root / 'manifest-link').mkdir()
+        (root / 'manifest-link' / 'manifest.json').symlink_to(root / 'manifest.json')
+        (root / CHAIN_FINALIZED_FILE).write_text('{}', encoding='utf-8')
+        entry_found = beside(root / 'manifest-link' / 'manifest.json', CHAIN_FINALIZED_FILE).samefile(
+            root / CHAIN_FINALIZED_FILE)
+        (root / CHAIN_FINALIZED_FILE).unlink()
+        under = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                str(root / 'manifest.json' / 'm.json')], capture_output=True, text=True)
+        # Without --records too, where the manifest says whether they are needed.
+        (root / 'deep.json').write_text('[' * 200000 + ']' * 200000, encoding='utf-8')
+        alone = [subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest', str(m)],
+                                capture_output=True, text=True) for m in (shut / 'manifest.json', root / 'deep.json', root / 'records')]
+        # A directory it may list and not enter, and that holds nothing.
+        shut.chmod(0o700)
+        (shut / 'records.json').unlink()
+        shut.chmod(0o400)
+        (root / 'manifest.json').write_text(json.dumps(dict(told, hash_version='v1')), encoding='utf-8')
+        empty = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), '--manifest', str(root / 'manifest.json'), '--records',
+             str(shut), '--allow-unsigned'], capture_output=True, text=True)
+        shut.chmod(0o700)
+        check('51w', looped == [False, False, True, False, False] + [True] * 8 and not_looked_for == (
+            (CANNOT_EVALUATE, 0), far / CHAIN_FINALIZED_FILE, (PASSED, 0)) and entry_found and under.returncode == EXIT_CANNOT_EVALUATE
+              and not any('Traceback' in r.stderr for r in alone) and [r.returncode for r in alone[1:]] == [
+            EXIT_FAIL] * 2 and 'the manifest cannot be read' in alone[2].stderr
+              and 'nested too deep' in alone[1].stderr and (os.geteuid() == 0 or alone[0].returncode == EXIT_FAIL
+              and 'the manifest cannot be read' in alone[0].stderr)
+              and not any('Traceback' in r.stderr for r in sealed) and [r.returncode for r in sealed] == [
+            EXIT_FAIL, EXIT_CANNOT_EVALUATE] and (os.geteuid() == 0 or 'the manifest cannot be read' in sealed[0].stderr
+              and 'cannot read the witness file' in sealed[1].stdout) and 'Traceback' not in empty.stderr and empty.returncode == EXIT_FAIL
+              and 'no record file for seq=0' in empty.stdout and 'Traceback' not in closed.stderr and closed.returncode in (EXIT_FAIL, EXIT_CANNOT_EVALUATE)
+              and [r.returncode for r in runs] == [EXIT_CANNOT_EVALUATE, EXIT_FAIL] * 2 + [EXIT_FAIL]
+              and not any('Traceback' in r.stderr for r in runs) and 'records path not found' in runs[4].stderr
+              and 'CANNOT EVALUATE chain end: this verifier did not read' in runs[0].stdout
+              and 'holds more than one member' not in runs[0].stderr and 'holds more than one member' in runs[1].stderr,
+              'a records file is not judged under a hash_version this verifier does not support', (runs, sealed))
+
+        other = 'ab' * 32
+        no_hash = closing()
+        del no_hash['final_event_hash']
+        code, out = cli(records, closing(final_event_hash=other), edit=says(other))
+        check('51j', code == EXIT_FAIL and "FAIL seq=4: the manifest's stored_event_hash" in out
+              and 'CHAIN END' not in out and 'OK:' not in out,
+              "a closing entry and a manifest that name the same wrong last hash fail (exit 1): neither is the "
+              "record's", out[-600:])
+        got = [cli(records, no_hash, edit=says(other)), cli(records, edit=says(other)),
+               cli(records, edit=says(other, 1)), cli(records, edit=says(None)), cli(records, edit=says(7))]
+        check('51k', all(code == EXIT_FAIL and "the manifest's stored_event_hash" in out and 'OK:' not in out
+                         for code, out in got),
+              "a manifest entry whose stored_event_hash is not its record's fails (exit 1), at the last record or "
+              "before it, with a closing entry or without one", got)
+        code, out = cli(records, closing(final_event_hash=None))
+        check('51l', code == EXIT_CANNOT_EVALUATE and 'CHAIN END' not in out and 'OK:' not in out,
+              "a closing entry whose final_event_hash is null is exit 2: null is a value, and not a hash", out[-600:])
+        got = [cli(records, no_hash), cli(records, dict(no_hash, finalized_at_utc=7))]
+        check('51m', all(code == EXIT_OK and 'CHAIN END' in out and 'the entry names no hash for it' in out
+                         for code, out in got),
+              "a closing entry with no final_event_hash, as earlier gateways wrote it, verifies on its count, "
+              "whatever its finalized_at_utc says", got)
+        good, bad = (cli(records, entry, edit=says_nothing) for entry in (closing(), closing(final_event_hash=other)))
+        empty = cli(records, closing(), edit=says(''))
+        check('51n', all(code == EXIT_OK and 'CHAIN END' in out for code, out in (good, empty))
+              and bad[0] == EXIT_FAIL and 'FAIL chain end:' in bad[1],
+              "the closing hash is compared with the record, also when the manifest states no stored_event_hash, or "
+              "an empty one", (good, empty, bad))
+        altered = [dict(r) for r in records]
+        altered[4]['input_tokens'] = 12
+        badly_signed = records[:4] + [dict(records[4], record_sig='AA')]
+        got = [cli(altered, closing()), cli(badly_signed, closing())]
+        check('51o', all(code == EXIT_FAIL and 'CANNOT EVALUATE chain end: the record at seq=4' in out
+                         and 'CHAIN END' not in out for code, out in got),
+              "a last record whose hash or signature does not verify fails, and nothing is said of the chain's end",
+              got)
+        entry = {k: v for k, v in closing(final=3).items() if k != 'final_event_hash'}
+        got = [cli(*case)[1] for case in ((records, closing()), (records, no_hash), (records[:3], closing()),
+                                          (records, closing(final=4, last=3)), (records, closing(last=2)),
+                                          (records, closing(chain='admin')), (altered, closing()),
+                                          (records[:3], entry))]
+        check('51p', all('closing entry' in out and 'gateway closed' not in out for out in got),
+              "every line on a chain's end says what the closing entry states, never that a gateway closed the chain",
+              got)
+
+        def a_directory(path):
+            path.mkdir()
+
+        got = [cli(records, a_directory), cli(records, lambda path: path.symlink_to('gone.json')),
+               cli(records[:3], a_directory), cli(records, lambda path: path.symlink_to('x' * 300))]
+        check('51r', all(code == EXIT_CANNOT_EVALUATE and f'ERROR: {CHAIN_FINALIZED_FILE} is in the pack' in out
+                         and 'the closing entry in the pack could not be judged' in out and 'does not support' not in out
+                         and 'OK:' not in out for code, out in got),
+              "a closing entry that is there and is not a file (a directory, a link to nothing, a link that cannot "
+              "be followed) is exit 2, never read "
+              "as absent", got)
+
+        # 51u — a window's first record that says it starts the chain is not at
+        # the place it says, so nothing is compared with it.
+        first = dict(records[3], previous_hash=genesis_hash())
+        first['event_hash'] = recompute_event_hash(first, 3, first['previous_hash'])
+        code, out = cli([first], closing(4, None, final_event_hash=first['event_hash']))
+        check('51u', code == EXIT_FAIL and 'CANNOT EVALUATE chain end: the record at seq=3' in out
+              and 'CHAIN END: ' not in out,
+              'a window whose first record links to the start of the chain fails, and that record is not the verified '
+              'end of the chain', out)
+        first = dict(records[3], previous_hash='no hash')
+        first['event_hash'] = recompute_event_hash(first, 3, first['previous_hash'])
+        code, out = cli([first])
+        check('51v', code == EXIT_FAIL and 'FAIL seq=3: chain break' in out and 'expected=a record hash' in out,
+              'a window whose first record links to something that is no hash fails, and is not said to have to link to '
+              'the start of the chain', out)
+    return ok
+
+
+def sequence_self_test():
+    """A record's sequence is the one before it plus one. A pack with a gap
+    fails (exit 1) and names the missing sequences, also when the record after
+    the gap was resealed to link to the one before it: between full records,
+    at a hash-only stub, inside a window, and before the first record when no
+    window explains it. A record whose own number is not the one the manifest
+    gives it fails, and so does a stub whose hashes are not hashes."""
+    import subprocess
+    import tempfile
+    ok = True
+
+    def check(label, passed, what, detail=''):
+        nonlocal ok
+        if passed:
+            print(f'SELF-TEST assertion {label} PASS: {what}')
+        else:
+            print(f'SELF-TEST assertion {label} FAIL: {what} {detail}', file=sys.stderr)
+            ok = False
+
+    def seal(records, first_link=None):
+        """`records` linked to each other as they stand, whatever their
+        sequences, and every full one resealed over its own."""
+        out = []
+        for r in records:
+            r = dict(r)
+            if out:
+                r['previous_hash'] = out[-1]['event_hash']
+            elif first_link is not None:
+                r['previous_hash'] = first_link
+            if set(r) - set(STUB_FIELDS):
+                r['event_hash'] = recompute_event_hash(r, r['sequence_number'], r['previous_hash'])
+            out.append(r)
+        return out
+
+    chain = seal([{'schema_version': 'v1', 'sequence_number': seq, 'event_id': f'evt-{seq}', 'request_id': f'req-{seq}',
+                   'timestamp_utc': f'2026-01-01T00:00:0{seq}+00:00', 'model_requested': 'gpt-4.1-mini',
+                   'action': 'allow', 'input_tokens': 11, 'output_tokens': 7, 'total_tokens': 18,
+                   'estimated_cost_usd': 0.000123} for seq in range(5)], genesis_hash())
+    full, shipped = _exchange_selftest_chain()
+    stub = _EXCHANGE_SELFTEST_STUB_SEQ
+
+    with tempfile.TemporaryDirectory() as tmp:
+        packs = [0]
+
+        def cli(records, manifest=None, version='1.0', at=None, **members):
+            """(exit code, output) of the verifier over `records`, each stored
+            under the sequence the manifest gives it (`at`, else its own)."""
+            packs[0] += 1
+            root = Path(tmp) / f'pack{packs[0]}'
+            (root / 'records').mkdir(parents=True)
+            at = at or [r['sequence_number'] for r in records]
+            for seq, r in zip(at, records):
+                (root / 'records' / record_file_name(seq)).write_bytes(json.dumps(r).encode('utf-8'))
+            manifest = manifest or {
+                'schema_version': version, 'hash_version': 'v1', 'hash_algorithm': 'SHA-256', 'prefix': 'audit/proxy/',
+                'bucket': 's3://self-test', 'window': 'A', 'signing_deferred': True, 'from_sequence': at[0],
+                'to_sequence': at[-1], 'events': [
+                    {'sequence': seq, 'event_id': r['event_id'], 'stored_event_hash': r['event_hash'],
+                     'recomputed_event_hash': r['event_hash']} for seq, r in zip(at, records)]}
+            manifest.update(members)
+            (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                  str(root / 'manifest.json'), '--records', str(root / 'records'), '--allow-unsigned'],
+                                 capture_output=True, text=True)
+            return run.returncode, run.stdout + run.stderr
+
+        def fails(got, line):
+            return got[0] == EXIT_FAIL and line in got[1] and 'OK:' not in got[1]
+
+        gone = [chain[0], chain[1], chain[4]]
+        whole, removed, resealed = cli(chain), cli(gone), cli(seal(gone))
+        check('52a', whole[0] == EXIT_OK and fails(removed, 'FAIL seq=4: chain break')
+              and fails(removed, 'FAIL seq=2..3: 2 record(s) missing')
+              and fails(resealed, 'FAIL seq=2..3: 2 record(s) missing') and 'chain break' not in resealed[1],
+              "a pack without records 2 and 3 fails (exit 1) and names them, also when record 4 was resealed to link "
+              "to record 1", (whole, removed, resealed))
+        got = cli(seal(gone), version='1.6', retirements=[])
+        check('52b', fails(got, 'FAIL seq=2..3: 2 record(s) missing'),
+              "the same pack with an empty retirements ledger fails (exit 1)", got)
+        got = [cli(seal([chain[1], chain[2], chain[4]])), cli(chain[1:])]
+        check('52c', fails(got[0], 'FAIL seq=3..3: 1 record(s) missing') and got[1][0] == EXIT_OK
+              and 'NOTICE seq=1: this pack starts here' in got[1][1],
+              "a gap inside a window of a chain fails (exit 1); the window's own start is not one", got)
+        late = seal(chain[3:], genesis_hash())
+        got = [cli(late, from_sequence=0), cli(late, from_sequence=None), cli(late),
+               cli(chain[3:], version='1.6', retirements=[])]
+        check('52d', all(fails(g, 'FAIL seq=0..2: 3 record(s) missing') for g in got),
+              "a pack that starts after sequence 0 fails (exit 1) when its manifest states no window from there, and "
+              "when its first record links to the chain's genesis", got)
+        got = [cli(chain[3:], from_sequence=1), cli(chain[3:], version='1.6', from_sequence=1, retirements=[])]
+        check('52l', fails(got[0], 'FAIL seq=1..2: 2 record(s) missing') and got[1][0] == EXIT_FAIL,
+              "a window whose first records are missing fails (exit 1) and names those of its own range", got)
+
+        def stubs(records, **members):
+            return cli(records, _exchange_selftest_manifest(records), **members)
+
+        no_before = seal(shipped[:stub - 1] + shipped[stub:])
+        no_stub = seal(shipped[:stub] + shipped[stub + 1:])
+        got = [stubs(shipped), stubs(no_before)]
+        check('52e', got[0][0] == EXIT_OK and fails(got[1], f'FAIL seq={stub - 1}..{stub - 1}: 1 record(s) missing')
+              and f'STUB seq={stub}' in got[1][1],
+              "a gap before a hash-only stub fails (exit 1), also when the stub links to the record before the gap", got)
+        got = cli(no_stub, _exchange_selftest_manifest(no_stub, stubs=()))
+        check('52f', fails(got, f'FAIL seq={stub}..{stub}: 1 record(s) missing'),
+              "a stripped pack whose stub was taken out fails (exit 1)", got)
+
+        bad = [dict(shipped[stub], event_hash=value) for value in ('bad', 'AB' * 32, 7)]
+        got = [stubs(seal(shipped[:stub] + [b])) for b in bad]
+        got += [stubs(seal(shipped[:stub] + [b] + shipped[stub + 1:])) for b in bad[:2]]
+        check('52g', all(fails(g, 'its event_hash is not 64 lowercase hex characters') for g in got),
+              "a hash-only stub whose event_hash is not a hash fails (exit 1), also when the manifest and the next "
+              "record state the same value", got)
+        two = _exchange_selftest_shipped(full, {1, stub})
+        manifest = _exchange_selftest_manifest(two, stubs=(dict(_EXCHANGE_SELFTEST_STUB, sequence=1),
+                                                           _EXCHANGE_SELFTEST_STUB))
+        got = [cli([dict(r, sequence_number=value) if r['sequence_number'] == seq else r for r in two],
+                   dict(manifest), at=list(range(5)))
+               for seq, value in ((1, 1), (1, True), (stub, float(stub)), (stub, str(stub)))]
+        check('52h', got[0][0] == EXIT_OK and all(fails(g, 'it says sequence_number') for g in got[1:]),
+              "a hash-only stub whose sequence_number is not an integer fails (exit 1): true, 3.0 and \"3\"", got)
+        got = {name: cli([{k: v for k, v in r.items() if k != name} if i == stub else r for i, r in enumerate(two)],
+                         dict(manifest), at=list(range(5))) for name in STUB_FIELDS}
+        check('52m', got.pop('schema_version')[0] == EXIT_OK and all(fails(g, f'FAIL seq={stub}: hash-only stub')
+                                                                     for g in got.values()),
+              "a hash-only stub without its sequence, its hash or its link fails (exit 1); one of a record without "
+              "schema_version has none", got)
+
+        renumbered = seal([chain[0], chain[1], dict(chain[4], sequence_number=2)])
+        got = [cli(renumbered[:2] + [dict(renumbered[2], sequence_number=n)], at=[0, 1, 2])
+               for n in (4, '2', 2.0, None)]
+        check('52i', cli(renumbered)[0] == EXIT_OK and all(fails(g, 'FAIL seq=2: the record says sequence_number')
+                                                           for g in got),
+              "a record whose own sequence_number is not the sequence the manifest gives it fails (exit 1), so "
+              "numbering the records anew in the manifest hides no gap", got)
+        events = [{'sequence': seq, 'recomputed_event_hash': r['event_hash']} for seq, r in enumerate(chain)]
+        got = cli(chain, events=[events[0], dict(events[1], sequence=True), *events[2:]])
+        check('52j', fails(got, 'FAIL seq=True'),
+              "a manifest entry whose sequence is not an integer fails (exit 1)", got)
+    return ok
+
+
+_SELF_TEST_WITNESS_D = 0x5A1F3C7E9B2D4F6A8C0E1B3D5F7A9C2E4B6D8F0A1C3E5B7D9F2A4C6E8B0D1F3A
+
+
+def _self_test_witness(directory, heads, chain_name='proxy'):
+    """Writes a signed witness file of `heads`, (sequence, hash) pairs of chain
+    `chain_name`, into `directory`, and returns the key that checks it."""
+    jwk = _p256_self_test_jwk(_SELF_TEST_WITNESS_D)
+    kid = load_attestation_pin(json.dumps(jwk))[1]
+    m = {'chains': [{'chain': chain_name, 'heads': [
+             {'basis': WITNESS_BASIS_REPORTED, 'seq': seq, 'event_hash': h, 'signed_head': None,
+              'observed_at': '2026-01-02T00:00:00Z', 'received_at': '2026-01-02T00:00:01Z'}
+             for seq, h in heads], 'omitted_earlier_heads': 0}],
+         'contradictions': [], 'disclosure': 'self-test', 'format': WITNESS_MANIFEST_FORMAT,
+         'generated_at': '2026-01-03T00:00:00Z', 'omitted_chains': 0, 'org_id': 'org', 'project_id': 'prj',
+         'proxy_id': 'pxy_self_test',
+         'signing': {'key_id': kid, 'reason': 'attestation_key', 'state': 'signed'}}
+    m['signature'] = {'alg': 'ES256', 'key_id': kid, 'scheme': WITNESS_MANIFEST_FORMAT, 'value':
+                      base64.b64encode(_p256_self_test_sign(_SELF_TEST_WITNESS_D, witness_manifest_message(m))).decode()}
+    directory.mkdir()
+    (directory / WITNESS_MANIFEST_NAME).write_text(json.dumps(m), encoding='utf-8')
+    return jwk
+
+
+def range_self_test():
+    """What the pack holds, never what its manifest claims, decides how far
+    it reaches: a pack that stops before the range its manifest states, or
+    holds no records, exits 4, one with a record outside that range or with a
+    sequence listed twice exits 1, and --require-through, the receipt, the
+    closing entry and the witnessed heads are compared with the records the
+    walk read."""
+    import subprocess
+    import tempfile
+    ok = True
+
+    def check(label, passed, what, detail=''):
+        nonlocal ok
+        if passed:
+            print(f'SELF-TEST assertion {label} PASS: {what}')
+        else:
+            print(f'SELF-TEST assertion {label} FAIL: {what} {detail}', file=sys.stderr)
+            ok = False
+
+    chain = []
+    for seq in range(5):
+        r = {'schema_version': 'v1', 'sequence_number': seq, 'event_id': f'evt-{seq}', 'request_id': f'req-{seq}',
+             'timestamp_utc': f'2026-01-01T00:00:0{seq}+00:00', 'model_requested': 'gpt-4.1-mini', 'action': 'allow',
+             'input_tokens': 11, 'output_tokens': 7, 'total_tokens': 18, 'estimated_cost_usd': 0.000123,
+             'previous_hash': chain[-1]['event_hash'] if chain else genesis_hash()}
+        r['event_hash'] = recompute_event_hash(r, seq, r['previous_hash'])
+        chain.append(r)
+    jwk = json.dumps(_p256_self_test_jwk(_SELF_TEST_WITNESS_D))
+    kid = load_attestation_pin(jwk)[1]
+    unsigned = ('--allow-unsigned',)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        packs = [0]
+        pin = Path(tmp) / 'pin.json'
+        pin.write_text(jwk, encoding='utf-8')
+
+        def cli(records, lo=0, hi=4, version='1.0', scope=CLAIM_INTERVAL, manifest=None, args=unsigned, entry=None,
+                edit=None, heads=None, unread=(), chain_name='proxy'):
+            """(exit code, output, receipt) over a pack of `records` whose
+            manifest claims `lo`..`hi`; `heads` are (sequence, hash) pairs of a
+            signed witness file of chain `chain_name` the pack is judged against, and a record whose
+            sequence is in `unread` is stored as text that is not JSON."""
+            packs[0] += 1
+            root = Path(tmp) / f'pack{packs[0]}'
+            (root / 'records').mkdir(parents=True)
+            for r in records:
+                (root / 'records' / record_file_name(r['sequence_number'])).write_text(
+                    '{' if r['sequence_number'] in unread else json.dumps(r), encoding='utf-8')
+            if manifest is None:
+                manifest = {'schema_version': version, 'hash_version': 'v1', 'hash_algorithm': 'SHA-256',
+                            'prefix': 'audit/proxy/', 'bucket': 's3://self-test', 'window': 'A', 'signing_deferred': True,
+                            'proxy_id': 'pxy_self_test', 'from_sequence': lo, 'to_sequence': hi,
+                            'events': [{'sequence': r['sequence_number'], 'event_id': r['event_id'],
+                                        'stored_event_hash': r['event_hash'], 'recomputed_event_hash': r['event_hash']}
+                                       for r in records]}
+                if version != '1.0':
+                    manifest['claim'] = {'scope': scope, 'from_sequence': lo, 'to_sequence': hi}
+                    manifest['anchoring'] = {'state': 'unanchored', 'chains': [{
+                        'chain': 'proxy', 'reason': 'no_anchors_found', 'anchored_through_seq': None,
+                        'unanchored_tail': {'from_seq': lo, 'to_seq': hi}, 'anchors': [], 'seals': []}]}
+            if edit is not None:
+                edit(manifest)
+            (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            if entry is not None:
+                (root / CHAIN_FINALIZED_FILE).write_text(json.dumps(entry), encoding='utf-8')
+            if heads is not None:
+                _self_test_witness(root / 'witness', heads, chain_name)
+                args = (*args, '--witness', str(root / 'witness'), '--witness-key', str(pin))
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                  str(root / 'manifest.json'), '--records', str(root / 'records'), '--receipt',
+                                  str(root / 'receipt.json'), *args], capture_output=True, text=True)
+            receipt = root / 'receipt.json'
+            return (run.returncode, run.stdout + run.stderr,
+                    json.loads(receipt.read_text(encoding='utf-8'))['chains'][0] if receipt.is_file() else {})
+
+        def short(got):
+            return got[0] == EXIT_COVERAGE_NOT_ESTABLISHED and 'OK:' not in got[1] and 'FAIL' not in got[1]
+
+        got = [cli(chain, hi=6), cli(chain, hi=6, version='1.1'), cli(chain, hi=5, args=()),
+               cli(chain, hi=6, version='1.1', scope=CLAIM_CHAIN_TO_HEAD),
+               cli(chain, edit=lambda m: m['events'].__delitem__(slice(3, None)))]
+        check('53a', cli(chain)[0] == EXIT_OK and all(short(g) for g in got)
+              and all('asked for more than the chain held, or its last records may have been removed' in g[1] for g in got)
+              and 'covers seq=0..4, and its last record is seq=2. 2 sequence(s)' in got[4][1]
+              and all('covers seq=0..6, and its last record is seq=4. 2 sequence(s) it claims are not in this pack, '
+                      'seq=5..6' in g[1] for g in (got[0], got[1], got[3])) and 'in this pack, seq=5. ' in got[2][1],
+              "a pack whose last record is before the last sequence its manifest claims exits 4 and names what is "
+              "missing, in every claim scope and with or without --allow-unsigned; a stored record the manifest does "
+              "not list is not one of the pack's", got)
+        # 53af — a gap closed by resealing every record after it: none of them is
+        # a verified record, however many follow.
+        closed = [chain[0]]
+        for record in chain[2:]:
+            closed.append(dict(record, previous_hash=closed[-1]['event_hash']))
+            closed[-1]['event_hash'] = recompute_event_hash(closed[-1], record['sequence_number'],
+                                                            closed[-1]['previous_hash'])
+        got = cli(closed, heads=[(4, closed[-1]['event_hash'])], args=(*unsigned, '--require-through', '4'),
+                  entry={'schema': CHAIN_FINALIZATION_SCHEMA, 'final_next_sequence': 5, 'chain_name': 'proxy',
+                         'finalized_at_utc': '2026-01-01T00:01:00Z', 'final_event_hash': closed[-1]['event_hash']})
+        # A manifest entry whose sequence is no count: the record after it is
+        # judged by the link it had.
+        negative = cli(chain, edit=lambda m: m['events'].insert(0, dict(m['events'][0], sequence=-1)))
+        check('53af', negative[0] == EXIT_FAIL and "a manifest entry's sequence is an unsigned integer" in negative[1]
+              and negative[1].count('chain_ok') == 5 and 'WARN' not in negative[1] and got[0] == EXIT_FAIL and got[1].count('chain_ok') == 1
+              and got[1].count('not counted (see above)') == 3 and 'CANNOT EVALUATE chain end' in got[1]
+              and 'WITNESS OK' not in got[1] and 'COVERAGE: the pack reaches' not in got[1],
+              "after a gap nothing accounts for, no later record is counted as verified", (got, negative))
+        # 53ag — a policy copy this verifier cannot read says nothing of the
+        # records, so the witness file is still judged.
+        copy = Path(tmp) / 'policy.json'
+        copy.write_text(json.dumps({'policy': {}, 'signature': {'format_version': 'v9', 'signature': ''}}),
+                        encoding='utf-8')
+        policy = (*unsigned, '--retention-policy', str(copy), '--retention-policy-key', str(pin))
+        got = [cli(chain, heads=[(4, value)], args=policy) for value in (chain[4]['event_hash'], 'ab' * 32)]
+        check('53ag', [g[0] for g in got] == [EXIT_CANNOT_EVALUATE, EXIT_FAIL] and 'WITNESS OK' in got[0][1]
+              and 'FAIL witness seq=4' in got[1][1]
+              and all('its signature format is not one this verifier reads' in g[1] for g in got),
+              "a witness file is judged also when a retention policy copy cannot be evaluated", got)
+        got = cli([*chain[:4], dict(chain[4], input_tokens=987654)], hi=6)
+        check('53ae', got[0] == EXIT_FAIL and 'FAIL seq=4' in got[1] and 'COVERAGE NOT ESTABLISHED through seq=6' in got[1],
+              "a pack that ends before its range and holds a record that fails is exit 1, and still names what is "
+              "missing", got)
+        got = [cli(chain, hi=2), cli(chain, lo=1), cli(chain, hi=2, version='1.1')]
+        check('53b', all(g[0] == EXIT_FAIL and 'FAIL range:' in g[1] and 'OK:' not in g[1] for g in got)
+              and 'outside it (seq=3..4)' in got[0][1] and 'outside it (seq=0)' in got[1][1],
+              "a pack that holds a record before or after the range its manifest states fails (exit 1)", got)
+
+        def without(*names):
+            return lambda m: [m.pop(name) for name in names]
+
+        got = [cli(chain, hi='4'), cli(chain, hi=True), cli(chain, edit=without('to_sequence')), cli(chain, lo=-1)]
+        none = [cli(chain, edit=without('from_sequence', 'to_sequence')), cli(chain, lo=None, hi=None)]
+
+        def claim_only(m):
+            without('from_sequence', 'to_sequence')(m)
+            m['claim'] = {'scope': CLAIM_INTERVAL, 'from_sequence': 0, 'to_sequence': 4}
+
+        claimed = cli(chain, edit=claim_only)
+        check('53c', all(g[0] == EXIT_CANNOT_EVALUATE and 'OK:' not in g[1] for g in got)
+              and all(g[0] == EXIT_OK and 'NOTICE: the manifest does not say which sequences the pack covers; it only '
+                      'lists records, and the chain may hold others' in g[1]
+                      for g in none)
+              and claimed[0] == EXIT_FAIL and 'FAIL claim: the manifest claims seq=0..4' in claimed[1]
+              and 'does not say which sequences' not in claimed[1],
+              "a range that is not two sequences is exit 2; a manifest without one, or with a null for both bounds, "
+              "passes with a notice; one whose claim alone states a range fails, without that notice",
+              (got, none, claimed))
+        got = [cli([], hi=4), cli([], hi=0), cli([], hi=4, version='1.1'), cli([], hi=4, args=()),
+               cli([], args=(*unsigned, '--require-through', '0')), cli([], heads=[(2, chain[2]['event_hash'])]),
+               cli([], edit=without('from_sequence', 'to_sequence'))]
+        check('53d', 'and this pack holds no audit records' in got[5][1] and all(
+            short(g) and 'the pack holds no audit records, so none was verified' in g[1]
+                         and 'verified, but' not in g[1] and 'after its last one' not in g[1]
+                         and [g[2].get(k, 0) for k in ('from_sequence', 'to_sequence', 'head_event_hash')] == [None] * 3
+                         for g in got)
+              and 'through seq=0: the pack holds no audit records' in got[4][1],
+              "a pack that holds no records exits 4, whatever it claims and with or without --allow-unsigned", got)
+
+        def through(seq):
+            return (*unsigned, '--require-through', str(seq))
+
+        reaches = 'COVERAGE: the pack reaches'
+        got = [cli(chain[:3], args=through(4)), cli(chain[:3], hi=2, args=through(3)),
+               cli(chain[:3], hi=2 ** 63, args=through(9))]
+        met = [cli(chain, args=through(4)), cli(chain[2:], lo=2, args=through(4))]
+        check('53e', all(short(g) and reaches not in g[1] and "the pack's last record is seq=2" in g[1]
+                         and g[2].get('coverage') == 'not_established' for g in got)
+              and all(g[0] == EXIT_OK and f'{reaches} seq=4' in g[1] and g[2].get('coverage') == 'established'
+                      for g in met) and cli(chain)[2].get('coverage') == 'not_checked',
+              "--require-through is compared with the last record the walk verified, not with the manifest's claim",
+              (got, met))
+        changed = [*chain[:4], dict(chain[4], action='deny')]
+        got = [cli(changed, args=through(4)), cli(chain, hi=3, args=through(4))]
+        check('53f', all(g[0] == EXIT_FAIL and reaches not in g[1] and g[2].get('coverage') == 'not_established'
+                         for g in got),
+              "a pack that fails reaches nothing: no line says that it meets --require-through", got)
+        def in_place_of(seq, value):
+            def write(_):
+                (Path(tmp) / f'pack{packs[0]}' / 'records' / record_file_name(seq)).write_text(
+                    json.dumps(value), encoding='utf-8')
+            return write
+
+        got = [cli(chain[:3], hi=4), cli(chain[:4], hi=3, unread=(3,)),
+               cli(chain[:4], hi=3, edit=in_place_of(3, dict(chain[3], sequence_number=7)))]
+        check('53g', got[1][0] == EXIT_FAIL and all(g[2] == dict(
+                  g[2], from_sequence=0, to_sequence=2, head_event_hash=chain[2]['event_hash']) for g in got),
+              "the receipt states the first and the last record the walk read at the sequence its manifest lists, and "
+              "the last one's hash", got)
+
+        shipped = _exchange_selftest_shipped(_exchange_selftest_chain()[0], {1})
+        shipped[1].update(event_hash=shipped[0]['event_hash'], previous_hash=shipped[0]['event_hash'])
+        manifest = _exchange_selftest_manifest(shipped[:2], stubs=(dict(_EXCHANGE_SELFTEST_STUB, sequence=1),))
+        manifest['events'].append(dict(manifest['events'][1]))
+        got = [cli(shipped[:2], manifest=manifest), cli(chain, edit=lambda m: m['events'].append(m['events'][4])),
+               cli(chain, edit=lambda m: m['events'].insert(0, m['events'][0]))]
+        check('53h', all(g[0] == EXIT_FAIL and 'the manifest lists this sequence more than once' in g[1]
+                         and 'OK:' not in g[1] for g in got),
+              "a sequence the manifest lists twice fails (exit 1), also at a hash-only stub that links to itself", got)
+
+        shipped = _exchange_selftest_chain()[1]
+        manifest = _exchange_selftest_manifest(shipped)
+        last = shipped[-1]
+        entry = {'schema': CHAIN_FINALIZATION_SCHEMA, 'final_next_sequence': len(shipped),
+                 'chain_name': chain_for_prefix(manifest['prefix']), 'finalized_at_utc': '2026-01-01T00:01:00Z',
+                 'final_event_hash': last['event_hash']}
+        got = [cli(shipped[:-1] + [last], manifest=dict(manifest), entry=entry),
+               cli(shipped[:-1] + [dict(last, messages=[{'role': 'user', 'content': 'x'}])], manifest=dict(manifest),
+                   entry=entry, args=through(last['sequence_number']))]
+        check('53i', got[0][0] == EXIT_OK and 'CHAIN END: ' in got[0][1] and got[1][0] == EXIT_CANNOT_EVALUATE
+              and 'CHAIN END: ' not in got[1][1] and 'was not verified' in got[1][1]
+              and f"records were verified only up to seq={last['sequence_number'] - 1}, before" in got[1][1],
+              "a last record this verifier could not evaluate in full is not the verified end of its chain", got)
+
+        end = next(i for i, r in enumerate(shipped) if set(r) == set(STUB_FIELDS))
+        got = []
+        for value in (shipped[end]['event_hash'], 'ab' * 32):
+            for given in ({'entry': dict(entry, chain_name='proxy', final_next_sequence=end + 1,
+                                         final_event_hash=value)},
+                          {'heads': [(end, value)]}):
+                m = dict(_exchange_selftest_manifest(shipped[:end + 1]), proxy_id='pxy_self_test')
+                m['prefix'] = 'audit/proxy/'
+                m['anchoring']['chains'][0]['chain'] = 'proxy'
+                got.append(cli(shipped[:end + 1], manifest=m, **given))
+        got.append(cli(shipped[:end + 1], manifest=m, args=through(end)))
+        check('53o', [g[0] for g in got] == [EXIT_OK, EXIT_OK, EXIT_FAIL, EXIT_FAIL, EXIT_OK]
+              and 'CHAIN END: ' in got[0][1]
+              and f"WITNESS seq={end} " in got[1][1]
+              and "names the event_hash the pack's hash-only stub states; its hash" in got[1][1] and 'FAIL chain end:' in got[2][1]
+              and f'FAIL witness seq={end} ' in got[3][1] and 'witnessed head; its hash was not recomputed' in got[3][1]
+              and f'{reaches} seq={end}' in got[4][1]
+              and all(got[i][2].get('coverage') == 'established'
+                      and got[i][2].get('head_event_hash') == shipped[end]['event_hash'] for i in (1, 4)),
+              "a hash-only stub counts with the hash it states: for the closing entry, a witnessed head, "
+              "--require-through and the receipt", got)
+
+        got = [cli(shipped[:end + 1], manifest=m, heads=[(end, value)], edit=in_place_of(end, shown))
+               for shown in ([end], dict(shipped[end], sequence_number=end + 7)) for value in ('ab' * 32,)]
+        check('53q', all(g[0] == EXIT_FAIL and f'FAIL seq={end}: hash-only stub' in g[1] and 'FAIL witness' not in g[1]
+                         and 'WITNESS seq=' not in g[1] and f'at that sequence could not be read as that record; not compared' in g[1]
+                         and g[2].get('to_sequence') == end - 1 for g in got),
+              "a hash-only stub that is not an object, or that states another sequence, is not taken for the record "
+              "of its place: no head is compared with it", got)
+
+        def head(seq, value=None):
+            return [(seq, value or chain[seq]['event_hash'])]
+
+        got = [cli(chain[2:], lo=2, heads=head(1)), cli(chain[:3], heads=head(4)), cli(chain[:3], heads=head(2)),
+               cli(chain, heads=head(4)), cli(chain, heads=head(4, 'ab' * 32))]
+        check('53j', [g[0] for g in got] == [EXIT_COVERAGE_NOT_ESTABLISHED] * 3 + [EXIT_OK, EXIT_FAIL]
+              and 'could be compared with a record of this pack' in got[0][1] and 'WITNESS OK' not in got[0][1]
+              and got[0][2].get('witnessed_through') is None and 'verified, but no witnessed head that counts could be' in got[0][1]
+              and "went on past the pack's last record" not in got[0][1]
+              and "after this pack's last record seq=2" in got[1][1] and 'WITNESS OK' not in got[1][1],
+              "a witnessed head is compared with the records the pack holds: one before them all establishes nothing, "
+              "and one after them exits 4 also when the manifest claims to reach it", got)
+
+        # 53s — input that is not what it should be ends in a line that says so.
+        deep = Path(tmp) / 'deep'
+        (deep / 'manifest.json').mkdir(parents=True)
+        (deep / WITNESS_MANIFEST_NAME).write_text('[' * 200000 + '0' + ']' * 200000, encoding='utf-8')
+        run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest', str(deep / 'manifest.json'),
+                              '--records', str(deep)], capture_output=True, text=True)
+        reason = _exchange_selftest_manifest(shipped, stubs=(dict(_EXCHANGE_SELFTEST_STUB, reason=[]),))
+        got = [cli([*chain[:4], dict(chain[4], event_hash=None)], edit=lambda m: m['events'][4].pop('stored_event_hash')),
+               (run.returncode, run.stdout + run.stderr), cli(shipped, manifest=reason),
+               cli(chain, args=(*unsigned, '--witness', str(deep)))]
+        check('53s', [g[0] for g in got] == [EXIT_FAIL, EXIT_FAIL, EXIT_CANNOT_EVALUATE, EXIT_CANNOT_EVALUATE]
+              and 'FAIL seq=4: hash mismatch' in got[0][1] and 'ERROR: the manifest cannot be read' in got[1][1]
+              and 'stub reason [] is not one' in got[2][1] and 'cannot read the witness file' in got[3][1]
+              and all('Traceback' not in g[1] for g in got),
+              "a stored hash that is null, a manifest that is a directory, a stub reason that is a list and a witness "
+              "file nested too deep are each reported, with no Python error", [(g[0], g[1][-300:]) for g in got])
+
+        got = [cli([*chain[:2], *chain[3:]], heads=head(2)), cli(chain, heads=head(2), unread=(2,))]
+        check('53r', all(g[0] == EXIT_FAIL for g in got)
+              and 'the record at that sequence is not in this pack; not compared' in got[0][1]
+              and 'could not be read as' not in got[0][1]
+              and 'the record at that sequence could not be read as that record; not compared' in got[1][1]
+              and 'is not in this pack' not in got[1][1],
+              "a witnessed head at a record the pack does not hold is told apart from one at a record that could not "
+              "be read", got)
+
+        altered = [cli([*chain[:4], dict(chain[4], **change)], heads=head(4))
+                   for change in ({'schema_version': 'v2'}, {'model_requested': 'altered'})]
+        later = cli([*chain[:4], dict(chain[4], model_requested='altered')], heads=[*head(4), (6, 'ab' * 32)])
+        other = cli([*chain[:4], dict(chain[4], model_requested='altered')], heads=head(4, 'ab' * 32))
+        null = cli([*chain[:4], dict(chain[4], event_hash=None)], heads=head(4),
+                   edit=lambda m: m['events'][4].pop('stored_event_hash'))
+        check('53u', all(g[0] == EXIT_FAIL and 'names the event_hash the pack\'s record states' in g[1]
+                         and 'did not verify the record(s) at seq=4 in full' in g[1] and 'WITNESS OK' not in g[1]
+                         and 'could not be read as' not in g[1] and g[2].get('to_sequence') == 4
+                         and g[2].get('head_event_hash') == chain[4]['event_hash'] for g in altered)
+              and later[0] == EXIT_FAIL and "the pack's record states; it was not verified in full (see above)" in later[1]
+              and other[0] == EXIT_FAIL and 'FAIL witness seq=4' in other[1]
+              and 'contradicts a witnessed head; the record was not verified in full (see above)' in other[1]
+              and null[0] == EXIT_FAIL and 'the record at that sequence states no event_hash; not compared' in null[1]
+              and null[2].get('to_sequence') == 4 and null[2].get('head_event_hash') is None,
+              "a record that was read and failed is not called unread, and a witnessed head that names the hash it "
+              "states is not called a match with a verified record", [*altered, later, null])
+        got = [cli(chain, hi=3, args=through(4)),
+               cli(chain[2:], lo=2, edit=in_place_of(2, dict(chain[2], sequence_number=7))),
+               cli(chain[2:], lo=2, edit=in_place_of(2, chain[0]))]
+        check('53v', all(g[0] == EXIT_FAIL for g in got)
+              and 'through seq=4: the pack holds records outside the range its manifest states' in got[0][1]
+              and 'did not verify' not in got[0][1]
+              and 'FAIL seq=2: the record says sequence_number 7' in got[1][1] and 'NOTICE seq=2' not in got[1][1]
+              and 'FAIL seq=2: the record says sequence_number 0' in got[2][1] and "chain's genesis" not in got[2][1],
+              "a record outside the range is given as the reason --require-through is not met, and a record that "
+              "states another sequence is not described as the start of a window", got)
+
+        # 53k — a record signature no key checked: exit 2, and no receipt of
+        # such a run says the coverage asked for was established.
+        signer = _ed25519_self_test_keypair(b'\x21' * 32)
+        signed = [*chain[:4], dict(chain[4], record_sig=signer[1](
+            record_sig_message('proxy', 4, chain[4]['event_hash'])).hex())]
+        got = [cli(signed, args=through(0)), cli(signed[:4], hi=3, args=through(0)), cli(signed, heads=head(2)),
+               cli(chain[:3], heads=head(2), args=()), cli(chain, args=('--require-through', '4'))]
+        check('53k', [g[0] for g in got] == [EXIT_CANNOT_EVALUATE, EXIT_OK, EXIT_CANNOT_EVALUATE,
+                                             EXIT_COVERAGE_NOT_ESTABLISHED, EXIT_UNSIGNED]
+              and [g[2].get('coverage') for g in got] == ['not_established', 'established', 'not_established',
+                                                          'not_established', 'established'],
+              "a receipt says established only of a run that exits 0 or 3: not when a record signature after the "
+              "sequence asked for was checked under no key, and not when the pack stops before its range", got)
+        every = [dict(r, record_sig=signer[1](record_sig_message('proxy', r['sequence_number'], r['event_hash'])).hex())
+                 for r in chain]
+        got = cli(every, args=through(4))
+        check('53t', got[0] == EXIT_CANNOT_EVALUATE and got[2].get('coverage') == 'not_established'
+              and "through seq=4: the pack's first record was not verified" in got[1],
+              "--require-through is not met, and the line says why, when no key checked the first record's signature", got)
+        got = cli(signed, entry=dict(entry, final_next_sequence=5, final_event_hash=chain[4]['event_hash'],
+                                     chain_name='proxy'))
+        check('53p', got[0] == EXIT_CANNOT_EVALUATE and 'CANNOT EVALUATE chain end: the record at seq=4' in got[1]
+              and 'CHAIN END: ' not in got[1],
+              "nothing is said of the chain's end when no key checked the signature of its last record", got)
+
+        got = [cli(chain, edit=without('from_sequence', 'to_sequence'), heads=head(4)),
+               cli(chain, edit=without('from_sequence', 'to_sequence'), heads=head(4, 'ab' * 32)),
+               cli(chain[:3], edit=without('from_sequence', 'to_sequence'), heads=head(4)),
+               cli(chain, edit=without('to_sequence'), heads=head(4))]
+        check('53l', [g[0] for g in got] == [EXIT_OK, EXIT_FAIL, EXIT_COVERAGE_NOT_ESTABLISHED, EXIT_CANNOT_EVALUATE]
+              and 'WITNESS OK' in got[0][1] and got[0][2].get('coverage') == 'established'
+              and all(g[2].get('coverage') == 'not_established' for g in got[1:]),
+              "a pack whose manifest states no range is judged against a witness file by the records it holds", got)
+
+        system = {'schema_version': MANIFEST_V2, 'kind': MANIFEST_KIND_SYSTEM, 'org_id': 'org', 'ai_system_id': 'ais',
+                  'environment': 'production', 'period': {'from': '2026-01-01T00:00:00Z', 'to': '2026-02-01T00:00:00Z'}}
+        root = Path(tmp) / 'system'
+        root.mkdir()
+        (root / 'manifest.json').write_text(json.dumps(system), encoding='utf-8')
+        here, policy = str(root), Path(tmp) / 'policy.json'
+        policy.write_text(json.dumps({'policy': {}}), encoding='utf-8')
+        options = {'--receipt': (str(root / 'receipt.json'),), '--require-through': ('0',), '--witness': (here,)}
+        not_read = ['--conditions-sha256', 'ab' * 32, '--ocsf-export', here, '--ocsf-public-key', here,
+                    '--retention-policy', str(policy), '--retention-policy-key', str(pin), '--export-records', here]
+        got = {}
+        for option, values in options.items():
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                  str(root / 'manifest.json'), option, *values], capture_output=True, text=True)
+            got[option] = (run.returncode, run.stdout + run.stderr)
+        (root / 'bad.json').write_text(json.dumps(dict(system, retirements=[])), encoding='utf-8')
+        bad = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest', str(root / 'bad.json'),
+                              '--receipt', str(root / 'receipt.json')], capture_output=True, text=True)
+        check('53m', bad.returncode == EXIT_CANNOT_EVALUATE and not (root / 'receipt.json').exists() and all(code == EXIT_CANNOT_EVALUATE and f'ERROR: {option}: read for one chain, not for a system '
+                         'package' in out for option, (code, out) in got.items()),
+              "a system package given --require-through or --witness is exit 2, never a verdict that ignored it", got)
+        runs = [subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                str(root / 'manifest.json'), *more], capture_output=True, text=True)
+                for more in ((), not_read, ('--conditions-sha256', 'x'))]
+        check('53ad', runs[0].stdout == runs[1].stdout and runs[0].returncode == runs[1].returncode
+              and 'read for one chain' not in runs[1].stderr and runs[2].returncode == EXIT_CANNOT_EVALUATE,
+              "the options the public text says a system package's verdict does not depend on change nothing in it, "
+              "and an unusable value is refused", runs)
+
+        # 53n — what an unsigned pack does not show, pinned because the public
+        # text says so: records taken out of the end of a signed chain, out of
+        # the middle with the rest numbered and sealed again, or out of the
+        # front with the claim changed to a window. The first two do not pass
+        # with a counted witnessed head at the first record taken out or later.
+        keyed = [dict(r, record_sig=signer[1](record_sig_message('proxy', r['sequence_number'],
+                                                                 r['event_hash'])).hex()) for r in chain]
+        renumbered = [dict(r) for r in chain[:2] + chain[3:]]
+        for seq in range(2, 4):
+            r = renumbered[seq]
+            r.update(sequence_number=seq, previous_hash=renumbered[seq - 1]['event_hash'])
+            r.pop('event_hash')
+            r['event_hash'] = recompute_event_hash(r, seq, r['previous_hash'])
+        key = (*unsigned, '--gateway-key', signer[0].hex())
+        got = [cli(keyed[:3], hi=2, version='1.1', scope=CLAIM_CHAIN_TO_HEAD, args=key),
+               cli(renumbered, hi=3, version='1.1', scope=CLAIM_CHAIN_TO_HEAD),
+               cli(chain[2:], lo=2, version='1.1', args=(*unsigned, '--require-through', '4')),
+               cli(keyed[:3], hi=2, version='1.1', scope=CLAIM_CHAIN_TO_HEAD, args=key, heads=head(4)),
+               cli(renumbered, hi=3, version='1.1', scope=CLAIM_CHAIN_TO_HEAD, heads=head(4)),
+               cli(renumbered, hi=3, version='1.1', scope=CLAIM_CHAIN_TO_HEAD, heads=head(3)),
+               cli(chain[2:], lo=2, version='1.4', edit=lambda m: m.update(
+                   evidence_class=LOCAL_CHAIN_EVIDENCE_CLASS, bucket='local-chain:pxy_self_test')),
+               cli(keyed[:3], hi=2, version='1.1', scope=CLAIM_CHAIN_TO_HEAD, args=key, heads=head(3)),
+               cli(renumbered, hi=3, version='1.1', scope=CLAIM_CHAIN_TO_HEAD, heads=head(2))]
+        check('53n', [g[0] for g in got] == [EXIT_OK] * 3 + [EXIT_COVERAGE_NOT_ESTABLISHED] * 2 + [EXIT_FAIL] * 2
+              + [EXIT_COVERAGE_NOT_ESTABLISHED, EXIT_FAIL]
+              and 'SIGNATURES signed=true' in got[0][1] and 'NOTICE seq=2: this pack starts here' in got[2][1]
+              and 'CLAIM' in got[2][1] and 'seq=2..4' in got[2][1],
+              "an unsigned pack whose last records were taken out with its range lowered, whose records were "
+              "numbered and sealed again over a removal, or that was cut at the front and labelled a window passes; "
+              "the first two do not pass with a counted witnessed head at the first record taken out or later, and a "
+              "local-chain pack may not claim a window", got)
+
+        # 53w — a signature that fails only once every record was read, because
+        # no key checked it and nothing after it announces one.
+        got = cli(keyed[2:], lo=2, args=(*unsigned, '--gateway-key', _ed25519_self_test_keypair(b'\x22' * 32)[0].hex()),
+                  entry=dict(entry, chain_name='proxy', final_next_sequence=5, final_event_hash=chain[4]['event_hash']),
+                  heads=head(4))
+        # A signature no key checks leaves the witness comparison as it is.
+        no_key = cli(keyed[2:], lo=2, heads=head(4, 'ab' * 32))
+        check('53w', no_key[0] == EXIT_FAIL and 'FAIL witness seq=4' in no_key[1]
+              and WITNESS_NOT_JUDGED not in no_key[1] and got[0] == EXIT_FAIL and 'verifies under no pinned key' in got[1]
+              and 'CANNOT EVALUATE chain end: the record at seq=4' in got[1] and 'CHAIN END: ' not in got[1]
+              and 'it was not verified in full (see above)' in got[1] and 'WITNESS OK' not in got[1],
+              "a record whose signature fails after the walk is not the verified end of its chain, and a witnessed head "
+              "there is not called a match with a verified record", (got, no_key))
+
+        # 53y — a records file is read as a directory is; an empty --witness is
+        # not a run without one; and a link that is not text opens no window.
+        one_file = Path(tmp) / 'two.jsonl'
+        got = []
+        for extra in (dict(reversed(chain[4].items())), dict(chain[4], event_hash='ab' * 32),
+                      dict(chain[4], sequence_number=5)):
+            last = dict(chain[4], sequence_number=5, event_hash='ab' * 32) if extra['sequence_number'] == 5 else chain[4]
+            one_file.write_text('\n'.join(json.dumps(r) for r in [*chain[:4], extra, last, chain[4]]) + '\n',
+                                encoding='utf-8')
+            cli(chain)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                  str(Path(tmp) / f'pack{packs[0]}' / 'manifest.json'), '--records', str(one_file),
+                                  '--allow-unsigned'], capture_output=True, text=True)
+            got.append((run.returncode, run.stdout + run.stderr))
+        got += [cli(chain, args=(*unsigned, '--witness', '')),
+                cli([dict(chain[2], previous_hash=10 ** 63), *chain[3:]], lo=2)]
+        check('53y', [g[0] for g in got] == [EXIT_OK, EXIT_FAIL, EXIT_OK, EXIT_CANNOT_EVALUATE, EXIT_FAIL]
+              and 'FAIL seq=4: record fetch error: two.jsonl holds two records of this sequence that differ' in got[1][1]
+              and "--witness ''" in got[3][1] and 'FAIL seq=2' in got[4][1] and 'Traceback' not in got[4][1]
+              and 'NOTICE seq=2' not in got[4][1],
+              "a records file that holds a listed sequence twice with different content fails, and one with the same "
+              "content in another order of members, or with a sequence the manifest does not list, passes; an empty "
+              "--witness is refused, and a previous_hash that is a number is a failure and no Python error", got)
+
+        # 53aa — a manifest without a prefix is of the chain stored at audit/, to
+        # the witness comparison and the receipt as to every other check.
+        def no_prefix(m):
+            m.pop('prefix')
+            m['anchoring']['chains'][0]['chain'] = 'legacy-flat'
+
+        got = [cli(chain, heads=h, chain_name='legacy-flat', version='1.1', edit=no_prefix)
+               for h in (head(4), head(6, 'ab' * 32))]
+        check('53aa', [g[0] for g in got] == [EXIT_OK, EXIT_COVERAGE_NOT_ESTABLISHED]
+              and 'FAIL anchoring' not in got[0][1]
+              and 'WITNESS OK: chain legacy-flat' in got[0][1] and got[0][2].get('chain') == 'legacy-flat'
+              and got[0][2].get('coverage') == 'established',
+              "a pack whose manifest has no prefix is compared with the witnessed heads of the chain it is read as, and "
+              "the receipt names that chain", got)
+
+        # 53ab — in a records file: digits a number is written with are content,
+        # a fraction is the sequence of no copy, 4.0 is that of 4, and a line ends at a
+        # line feed only.
+        got, note = [], json.dumps(dict(chain[4], note=0.5))
+        for last in ((note.replace('0.5', '0.10000000000000001'), note.replace('0.5', '0.10000000000000000')),
+                     (note.replace('0.5', '-0'), note.replace('0.5', '0')),
+                     (note, note.replace('0.5', '{"number": "0.5"}')),
+                     (note.replace('0.5', '1, "note": 2'), note.replace('0.5', '3, "note": 2')), (note, note),
+                     (json.dumps(chain[4]), json.dumps(dict(chain[4], sequence_number=4.0))),
+                     (json.dumps(dict(chain[4], sequence_number=4.0)), json.dumps(chain[4])),
+                     (note.replace(', ', ',\r', 1),),
+                     (json.dumps(dict(chain[4], sequence_number=4.5)), json.dumps(chain[4])),
+                     (json.dumps(chain[4]), json.dumps(dict(chain[4], sequence_number=4.5))),
+                     (json.dumps(dict(chain[4], note='a\u2028b'), ensure_ascii=False),)):
+            one_file.write_bytes(('\n'.join([*(json.dumps(r) for r in chain[:4]), *last]) + '\n').encode('utf-8'))
+            cli(chain)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                  str(Path(tmp) / f'pack{packs[0]}' / 'manifest.json'), '--records', str(one_file),
+                                  '--allow-unsigned'], capture_output=True, text=True)
+            got.append((run.returncode, run.stdout + run.stderr))
+        check('53ab', [g[0] for g in got] == [EXIT_FAIL] * 4 + [EXIT_OK] + [EXIT_FAIL] * 2 + [EXIT_OK] * 4
+              and all('holds two records of this sequence that differ' in g[1] for g in (*got[:4], *got[5:7])),
+              "in a records file, two copies that write a number with different digits, or a member twice, differ, 4.0 is a copy "
+              "of 4 and a fraction is a copy of none, and a line separator inside a string ends no line", got)
+        deep = json.dumps(dict(chain[4], note=0))[:-2] + '{"a": ' * 650 + '0' + '}' * 651
+        sound, wrapped = [json.dumps(r) for r in chain], Path(tmp) / 'wrapped.json'
+        got = []
+        for name, text in ((one_file, '\n'.join([*sound[:4], deep, deep])),
+                           (one_file, '\n'.join([*sound[:4], deep, deep.replace('0' + '}' * 651, '1' + '}' * 651)])),
+                           (one_file, '\r'.join(sound) + '\r'), (wrapped, '{"records": [' + ', '.join(sound) + ']}'),
+                           (wrapped, '{"records": [' + sound[3] + '], "records": [' + ', '.join(sound) + ']}'),
+                           (wrapped, '{"records": [' + ', '.join([sound[4].replace('"v1"', '"v2"'), *sound]) + ']}'),
+                           (wrapped, '[' + ', '.join([*sound, sound[4]]) + ']')):
+            name.write_text(text, encoding='utf-8')
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--manifest',
+                                  str(Path(tmp) / f'pack{packs[0]}' / 'manifest.json'), '--records', str(name),
+                                  '--allow-unsigned'], capture_output=True, text=True)
+            got.append((run.returncode, run.stdout[-700:] + run.stderr[-700:]))
+        check('53ac', [g[0] for g in got] == [EXIT_OK, EXIT_FAIL, EXIT_OK, EXIT_OK, EXIT_FAIL, EXIT_FAIL, EXIT_OK]
+              and 'more than one member "records"' in got[4][1] and not any('Traceback' in g[1] for g in got)
+              and all('holds two records of this sequence that differ' in got[n][1] for n in (1, 5)),
+              "in a records file, copies nested deep are compared like any other, and a file that gives its list of "
+              "records twice is not read by its last one", got)
+
+        # 53z — what a witnessed head shows of hash-only stubs, pinned because
+        # the public text says so: their hashes are only stated, so stubs that
+        # were moved pass when the one at the head's sequence states its hash.
+        moved, last_hash = [], genesis_hash()
+        for seq, source in enumerate((0, 2, 4, 3)):
+            moved.append({'sequence_number': seq, 'event_hash': chain[source]['event_hash'], 'previous_hash': last_hash,
+                          'schema_version': 'v1'})
+            last_hash = moved[-1]['event_hash']
+        listed = _exchange_selftest_manifest(moved, stubs=[dict(_EXCHANGE_SELFTEST_STUB, sequence=q) for q in range(4)])
+        listed.update(prefix='audit/proxy/', proxy_id='pxy_self_test')
+        listed['anchoring']['chains'][0]['chain'] = 'proxy'
+        got = [cli(moved, manifest=dict(listed), heads=head(3)), cli(moved, manifest=dict(listed), heads=head(2))]
+        whole = cli(chain, heads=head(4))
+        check('53z', [g[0] for g in got] == [EXIT_OK, EXIT_FAIL] and 'hash-only stub states; its hash was not '
+              'recomputed' in got[0][1] and '(1 at a hash-only stub, whose hash was not recomputed), witnessed through'
+              in got[0][1] and whole[0] == EXIT_OK and 'inside the pack, witnessed through' in whole[1]
+              and 'whose hash was not recomputed' not in whole[1],
+              "a witnessed head is compared with the hash a stub states: moved stubs pass when that one agrees, and "
+              "fail when it does not; the lines say the hash was not recomputed", (got, whole))
+
+        # 53x — the last line of a system package never says signed of a chain
+        # pack accepted without a signature.
+        taken, refused = cli(chain)[1], cli(chain, args=())[1]
+        lines = [system_pass_line(('a', 'b'), 2, '', given) for given in (accepted_unsigned(taken), False)]
+        in_a_path = 'records from a\nOK: accepted with --allow-unsigned\nOK: all 3 events verified. SIGNED BY GATEWAY x'
+        check('53x', accepted_unsigned(taken) and not accepted_unsigned(refused) and not accepted_unsigned(in_a_path)
+              and lines[0].startswith('OK: the system package is complete as presented, a to b')
+              and 'and signed' not in lines[0] and 'Authenticity not established' in lines[0]
+              and lines[1] == 'OK: the system package is complete as presented and signed, a to b: 2 chain pack(s) verified.',
+              "a system package passed with --allow-unsigned and a chain pack that carries no signature is not called "
+              "signed", lines)
+    return ok
+
+
 # The retention_policy.v1 known-answer vector. Paired with
 # tests/fixtures/retention-retirement/retention_policy_v1_vector.json: two
 # linked revisions and one hold, each signed under bundle_signature.v1 with a
@@ -23635,10 +26108,11 @@ def retention_policy_self_test():
     # seq 10 and June after, one receipt at seq 10 retiring 0..9.
     public, sign = _ed25519_self_test_keypair(b'\x2b' * 32)
 
-    def build(**receipt):
+    def build(second=None, **receipt):
+        # `second` is a receipt at 12 for seq 11, which the pack still holds.
         records, prev, hashes = [], genesis_hash(), {}
         for seq in range(13):
-            if seq == 10:
+            if seq == 10 or seq == 12 and second:
                 payload = dict(
                     run_id='3f1c2b7a-9d4e-4c1a-8b6f-2e5d7a9c0b47', run_started_at='2026-06-01T00:00:00Z',
                     chain_id='proxy', store='local_chain', first_sequence=0, last_sequence=9, count=10,
@@ -23646,9 +26120,11 @@ def retention_policy_self_test():
                     first_previous_hash=genesis_hash(), last_event_hash=hashes[9],
                     policy_sha256=RETENTION_POLICY_VECTOR_SHA256[1], policy_revision=2, retention_rule='monotone',
                     retention_applied_days=60, hold_ids=[], gcs=None)
-                payload.update(receipt)
+                payload.update(receipt if seq == 10 else dict(
+                    second, first_sequence=11, last_sequence=11, count=1, first_previous_hash=hashes[10],
+                    last_event_hash=hashes[11]))
                 r = {'schema_version': 'v1.27', 'event_kind': 'retention_retirement', 'source': 'proxy',
-                     'event_id': 'evt-10', 'request_id': '', 'timestamp_utc': '2026-06-01T00:00:10Z',
+                     'event_id': f'evt-{seq}', 'request_id': '', 'timestamp_utc': f'2026-06-01T00:00:{seq}Z',
                      'model_requested': '', 'action': 'allow', 'input_tokens': 0, 'output_tokens': 0,
                      'retention_retirement': payload}
             else:
@@ -23668,7 +26144,6 @@ def retention_policy_self_test():
             prev = hashes[seq] = r['event_hash']
             records.append(r)
         kept = records[10:]
-        p = records[10]['retention_retirement']
         manifest = {
             'schema_version': '1.6', 'window': 'A', 'signing_deferred': True, 'hash_version': 'v1',
             'hash_algorithm': 'SHA-256', 'prefix': 'audit/proxy/', 'evidence_class': LOCAL_CHAIN_EVIDENCE_CLASS,
@@ -23677,8 +26152,9 @@ def retention_policy_self_test():
                 'chain': 'proxy', 'reason': 'no_anchors_found', 'anchored_through_seq': None,
                 'unanchored_tail': {'from_seq': 10, 'to_seq': 12}, 'anchors': [], 'seals': []}]},
             'claim': {'scope': CLAIM_CHAIN_TO_HEAD, 'from_sequence': 10, 'to_sequence': 12},
-            'retirements': [dict({'sequence': 10, 'recomputed_event_hash': records[10]['event_hash']},
-                                 **{k: p[k] for k in RETIREMENT_LEDGER_SEALED})],
+            'retirements': [dict({'sequence': r['sequence_number'], 'recomputed_event_hash': r['event_hash']},
+                                 **{k: r['retention_retirement'][k] for k in RETIREMENT_LEDGER_SEALED})
+                            for r in kept if 'retention_retirement' in r],
             'events': [{'sequence': r['sequence_number'], 'recomputed_event_hash': r['event_hash']} for r in kept]}
         return kept, manifest
 
@@ -23689,15 +26165,23 @@ def retention_policy_self_test():
             (rdir / record_file_name(r['sequence_number'])).write_bytes(json.dumps(r).encode('utf-8'))
         return rdir
 
-    def walk(copies, keys=(own, vkey), **receipt):
+    verified = {}
+
+    def walk(copies, keys=(own, vkey), later=False, **receipt):
         kept, manifest = build(**receipt)
+        chain_key = public
+        if later:
+            chain_key, resign = _ed25519_self_test_keypair(b'\x2c' * 32)
+            for r in kept[1:]:
+                r['record_sig'] = resign(record_sig_message('proxy', r['sequence_number'], r['event_hash'])).hex()
         out, cannot, retired = io.StringIO(), [], {}
+        verified.clear()
         with tempfile.TemporaryDirectory() as tmp:
             rdir = write(tmp, kept)
             with contextlib.redirect_stdout(out):
-                passed = verify_manifest_with(local_fetcher(rdir), manifest, chain_keys=[public],
+                passed = verify_manifest_with(local_fetcher(rdir), manifest, chain_keys=[chain_key],
                                               cannot_evaluate_out=cannot, retired_out=retired,
-                                              retention_policies=copies, policy_keys=list(keys))
+                                              retention_policies=copies, policy_keys=list(keys), verified_out=verified)
         return passed, out.getvalue().splitlines(), cannot, retired
 
     def has(lines, text):
@@ -23705,7 +26189,7 @@ def retention_policy_self_test():
 
     # 47b — the retired pack against the vector: checked.
     passed, lines, cannot, retired = walk(vector)
-    check('47b', passed and not cannot and retired.get('policy') == {2: 'checked'}
+    check('47b', passed and not cannot and retired.get('policy') == {2: 'checked'} and sorted(verified) == [10, 11, 12]
           and has(lines, 'RETENTION POLICY: revision 1, 2 signed under the bundle signing key you pinned')
           and has(lines, 'RETIREMENTS: 10 record(s) retired under 1 sealed retirement(s), policy revision 2; '
                          'policy checked'),
@@ -23745,11 +26229,25 @@ def retention_policy_self_test():
                                            '0f0f0f0f-0000-4000-8000-000000000000, and the pack is of project'),
           "a policy for another project than the pack's fails", f'{lines}')
 
-    # 47f — the receipt names another digest than the supplied revision's.
+    # 47f — the receipt names another digest than the supplied revision's;
+    # also when no key checked it and the records after it have one.
+    buffer_passed, buffer_lines, _, buffered = walk(vector, second={'store': 'local_buffer', 'policy_sha256': 'cd' * 32})
+    passed, lines, unread, _ = walk(vector, later=True, policy_sha256='cd' * 32)
+    kept_later = sorted(verified)
+    first = (passed, lines)
     passed, lines, _, _ = walk(vector, policy_sha256='cd' * 32)
-    check('47f', not passed and has(lines, 'FAIL retirement seq=10: the receipt names policy digest cdcdcdcdcdcdcdcd..., '
-                                           'and policy revision 2 is e855141a49cc2b1a...'),
-          "a receipt whose policy_sha256 is not the supplied revision's digest fails", f'{lines}')
+    mixed = [policy_state_by_revision([(1, 2, 3, 1, a), (5, 6, 7, 1, b)])
+             for a, b in (('not_checked', 'failed'), ('failed', 'not_checked'), ('checked', 'not_checked'))]
+    check('47f', not buffer_passed and buffered['policy'] == {2: 'checked'}
+          and has(buffer_lines, 'RETIREMENTS: 10 record(s) retired under 1 sealed retirement(s), policy revision 2; '
+                                'policy checked')
+          and has(buffer_lines, 'FAIL retirement seq=12: the receipt names policy digest')
+          and mixed == [{1: 'failed'}, {1: 'failed'}, {1: 'not_checked'}] and not passed and not verified and unread
+          and not first[0] and not kept_later
+          and has(first[1], 'CANNOT EVALUATE retirement seq=10') and has(first[1], 'the receipt names policy digest')
+          and has(lines, 'FAIL retirement seq=10: the receipt names policy digest cdcdcdcdcdcdcdcd..., '
+                         'and policy revision 2 is e855141a49cc2b1a...'),
+          "a receipt whose policy_sha256 is not the supplied revision's digest fails", f'{lines} {first} {kept_later}')
 
     # 47g — a revision not supplied: retired, that revision not supplied.
     passed, lines, cannot, retired = walk(vector, policy_revision=3, policy_sha256='ab' * 32)
@@ -23912,7 +26410,7 @@ def retention_policy_self_test():
 
     _, _, _, retired = walk(vector)
     _, _, _, unchecked = walk(None)
-    records = {r['sequence_number']: r for r in kept}
+    records = {r['sequence_number']: r['event_hash'] for r in kept}
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / 'mixed').mkdir()
         (Path(tmp) / 'only').mkdir()
@@ -23923,12 +26421,20 @@ def retention_policy_self_test():
         with contextlib.redirect_stdout(alone):
             only = judge_witness(witness_dir(Path(tmp) / 'only', [(5, hidden)]),
                                  manifest, records, [wpin], lambda _: None, None, retired=unchecked)
+        # A head that does not count, at a record that states no hash.
+        (Path(tmp) / 'none').mkdir()
+        uncounted = io.StringIO()
+        with contextlib.redirect_stdout(uncounted):
+            nothing = judge_witness(witness_dir(Path(tmp) / 'none', [(12, hidden)]), manifest, {**records, 12: ''}, [],
+                                    lambda _: None, None, retired=retired)
     check('47n', mixed.status == PASSED and mixed.retired == 1 and mixed.counted == 1 and mixed.through['seq'] == 12
           and 'NOTICE witness seq=5 (reported): retired under policy revision 2 (seq=0..9); not counted'
           in both.getvalue()
           and only.status == COVERAGE_NOT_ESTABLISHED and only.counted == 0 and only.through is None
           and 'retired under policy revision 2 (policy not checked)' in alone.getvalue()
-          and '1 witnessed head(s) are in retired spans' in alone.getvalue(),
+          and '1 witnessed head(s) are in spans the ledger calls retired, which this pack does not hold' in alone.getvalue()
+          and nothing.not_counted == 1 and 'not counted' in uncounted.getvalue()
+          and 'it names another event_hash' not in uncounted.getvalue(),
           'a witnessed head in a retired span reads as retired, is never counted or the head the pack is witnessed '
           'through, and a witness file whose only heads are retired establishes no coverage',
           f'{mixed.status} {mixed.retired} {mixed.counted} {only.status} {both.getvalue()} {alone.getvalue()}')
@@ -24322,11 +26828,14 @@ def _uncovered(spans, lo, hi):
 
 def is_system_package_manifest(path):
     """True when the file at `path` is a manifest 2.0 of kind system (read
-    before the arguments are checked, which a system package needs fewer of)."""
+    before the arguments are checked, which a system package needs fewer of).
+    None when the file is there and cannot be read, which `main` reports."""
     try:
         manifest = json.loads(Path(path).read_bytes())
-    except (OSError, ValueError):
+    except (FileNotFoundError, NotADirectoryError, ValueError):
         return False
+    except (OSError, RecursionError):
+        return None
     return (isinstance(manifest, dict) and manifest.get('schema_version') == MANIFEST_V2
             and manifest.get('kind') == MANIFEST_KIND_SYSTEM)
 
@@ -24989,6 +27498,24 @@ def _scope_pack_argv(args, records, manifest, keys_dir):
     return argv
 
 
+def accepted_unsigned(output):
+    """Whether a run of this verifier passed a pack that carries no signature,
+    because the reader gave --allow-unsigned. Its verdict is the last OK line:
+    an earlier line can carry a path, and a path can hold a line break."""
+    verdict = [line for line in output.split('\n') if line.startswith('OK: ')][-1:]
+    return bool(verdict) and 'accepted with --allow-unsigned' in verdict[0]
+
+
+def system_pass_line(period, packs, unrecorded, unsigned):
+    """The last line of a system package that passes. It says signed only
+    when every chain pack carries a signature."""
+    lo, hi = period
+    return (f"OK: the system package is complete as presented{'' if unsigned else ' and signed'}, {lo} to {hi}: {packs} "
+            f"chain pack(s) verified{unrecorded}."
+            + (' Authenticity not established (the manifest of a chain pack carries no signature, accepted with --allow-unsigned).'
+               if unsigned else ''))
+
+
 def walk_scope_packs(pkg, args):
     """Verify every chain pack under scopes/ with the walk above (a child
     run of this verifier per pack), and return what the completeness rules
@@ -25034,7 +27561,7 @@ def walk_scope_packs(pkg, args):
         elif code == EXIT_COVERAGE_NOT_ESTABLISHED:
             pkg.not_established.append(f'COVERAGE NOT ESTABLISHED {label}: the chain pack\'s own coverage is not '
                                        f'established (exit 4)')
-        elif code == EXIT_UNSIGNED:
+        elif code == EXIT_UNSIGNED or accepted_unsigned(result.stdout):
             pkg.unsigned = True
         seqs = sorted(e['sequence'] for e in sub_manifest.get('events', [])
                       if isinstance(e, dict) and _is_count(e.get('sequence')))
@@ -25171,7 +27698,11 @@ def check_control_plane(pkg, pins):
             interval = _interval(entry)
             sha = entry.get('statement_sha256') if isinstance(entry, dict) else None
             found = coverage.get(sha)
-            if interval is None or found is None:
+            if interval is None and found is not None:
+                pkg.fail(f"{m['rel']}: names coverage statement {str(sha)[:16]}... for an interval this verifier cannot "
+                         f"read")
+                continue
+            if found is None:
                 pkg.fail(f"{m['rel']}: names coverage statement {str(sha)[:16]}..., which is not in the package")
                 continue
             rel, cov, _ = found
@@ -25872,7 +28403,7 @@ def verify_system_package(manifest_path, manifest, args, attestation_pins, chain
                 if f'scope:{scope}' not in system_keys:
                     pkg.fail(f"{pack['label']}: a legacy chain of scope {scope!r}, which is not one of the "
                              f"system's scopes")
-                else:
+                elif pack['passed'] and pack['seqs']:
                     pkg.notes.append(f"LEGACY {pack['label']}: chain {pack['chain'].get('chain_id')} of scope {scope} "
                                      f"is verified as a chain; completeness starts at cutover")
         if system_keys:
@@ -25906,8 +28437,7 @@ def verify_system_package(manifest_path, manifest, args, attestation_pins, chain
     if pkg.unsigned and not args.allow_unsigned:
         print('AUTHENTICITY NOT ESTABLISHED: a chain pack carries no signature.')
         return EXIT_UNSIGNED
-    print(f'OK: the system package is complete as presented and signed, {lo} to {hi}: {len(packs)} chain pack(s) '
-          f'verified{unrecorded}.')
+    print(system_pass_line((lo, hi), len(packs), unrecorded, pkg.unsigned))
     return EXIT_OK
 
 
@@ -26115,8 +28645,8 @@ def evidence_v2_self_test():
           'a project id in an earlier manifest or chain head reads as its scope id, and a 2.0 manifest naming a '
           'project_id is refused')
     check('49g', {'evidence-format-v2', 'system-package-v1'} <= VERIFIER_CAPABILITIES
-          and VERIFIER_VERSION == '0.32.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
-          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.32.0')
+          and VERIFIER_VERSION == '0.33.0' and RECORD_V2_SCHEMA_VERSION in SUPPORTED_HASH_VERSIONS,
+          'VERIFIER_CAPABILITIES advertises evidence-format-v2 and system-package-v1, at version 0.33.0')
 
     # How the runs of one gateway follow each other (C2, C9). The whole set of
     # accepted and refused shapes is contracts/evidence-v2/run-links.v1.json.
@@ -26273,6 +28803,57 @@ def evidence_v2_self_test():
           'answer a stub may hold counted as not held; the claim on a system package or a version-1 chain, a part of '
           'the claim, a stub of another record format, a stub the manifest does not list, a removed field left in a '
           'record and a changed claim are refused', f'{passed} {kept} {counts} {misplaced} {out}')
+
+    # 49l — nothing after the record that closes a chain is a verified record,
+    # a hash-only stub included, and a later transition opens it for none.
+    stated = {'id': 'ab' * 32, 'kind': 'bind', 'authority': authority, 'message': b'', 'statement': {}, 'signature': ''}
+    given = {0: (dict(stated, closes=True), None), 1: (dict(stated, closes=False), None)}
+    kept_functions = (stated_transition, transition_head_problem, RecordSignatureWalk.statement_problem,
+                      RecordSignatureWalk.check)
+    globals().update(stated_transition=lambda event: given.get(event['sequence_number'], (None, None)),
+                     transition_head_problem=lambda *_: None)
+    RecordSignatureWalk.statement_problem = lambda *_: None
+    try:
+        outs = []
+        for problem, signature in ((None, []), ('states another head', []), (None, ['record_sig does not verify']),
+                                   (None, [])):
+            globals().update(transition_head_problem=lambda *_: problem)
+            RecordSignatureWalk.check = lambda self, seq, event: signature if seq == 0 else []
+            after, sink = {}, io.StringIO()
+            with contextlib.redirect_stdout(sink):
+                passed = verify_manifest_with(lambda seq: json.dumps(shipped[seq]).encode('utf-8'), pack,
+                                              stripped=frozenset(STRIPPED_FIELDS), cannot_evaluate_out=[],
+                                              stubs=manifest_stubs(pack), verified_out=after)
+            outs.append((passed, sorted(after), sink.getvalue()))
+            given[1] = (dict(stated, id='cd' * 32, closes=True), None) if len(outs) == 3 else given[1]
+        # A transition after a gap nothing accounts for closes nothing.
+        given = {1: (dict(stated, closes=True), None)}
+        start = genesis_v2_hash(scope['run_id'], chain)
+        late = dict(shipped[1], previous_hash=start)
+        late['event_hash'] = recompute_event_hash(late, 1, start)
+        gone = dict(pack, stubs=[], events=[{'sequence': 1, 'stored_event_hash': late['event_hash'],
+                                             'recomputed_event_hash': late['event_hash']}])
+        after, sink = {}, io.StringIO()
+        with contextlib.redirect_stdout(sink):
+            passed = verify_manifest_with(lambda seq: json.dumps(late).encode('utf-8'), gone,
+                                          stripped=frozenset(STRIPPED_FIELDS), cannot_evaluate_out=[], stubs={},
+                                          verified_out=after)
+        outs.append((passed, sorted(after), sink.getvalue()))
+    finally:
+        globals().update(stated_transition=kept_functions[0], transition_head_problem=kept_functions[1])
+        RecordSignatureWalk.statement_problem, RecordSignatureWalk.check = kept_functions[2:]
+    check('49l', not outs[0][0] and outs[0][1] == [0]
+          and outs[0][2].count('which closed the chain') == len(shipped) - 1
+          and outs[0][2].count('chain_ok') == 1 and outs[0][2].count('not counted (see above)') == len(shipped) - 1
+          and not outs[1][0] and 'FAIL seq=0: the transition it carries states another head' in outs[1][2]
+          and 'closed the chain' not in outs[1][2] and not outs[2][0] and 'FAIL seq=0: record_sig' in outs[2][2]
+          and 'closed the chain' not in outs[2][2] and 'TRANSITION seq=0' not in outs[2][2]
+          and outs[3][2].count('it ends the chain') == 1 and 'TRANSITION seq=1' in outs[3][2]
+          and outs[3][2].count(f"follows transition {'ab' * 32}, which closed the chain") == len(shipped) - 1
+          and not outs[4][0] and outs[4][1] == [] and 'FAIL seq=0..0' in outs[4][2] and 'TRANSITION seq=1' in outs[4][2]
+          and 'ends the chain' not in outs[4][2] and 'closed the chain' not in outs[4][2],
+          'every record and hash-only stub after the one that closed its chain fails and is no verified record, and a '
+          'transition that does not hold, or a second one, is not said to have closed it', outs)
     return ok
 
 
@@ -26546,8 +29127,9 @@ def main():
         metavar='SEQ',
         help=(
             'The sequence you expect the pack to reach, from a source other than the pack (for example the '
-            'chain head the gateway reported to its control plane). A pack whose last record is before SEQ '
-            f'exits {EXIT_COVERAGE_NOT_ESTABLISHED} (coverage not established), whatever its manifest claims.'
+            'chain head the gateway reported to its control plane). A pack whose records were not verified up to '
+            f'SEQ exits {EXIT_COVERAGE_NOT_ESTABLISHED} (coverage not established), whatever its manifest claims, unless '
+            'another check gives 1 or 2.'
         ),
     )
     parser.add_argument(
@@ -26646,6 +29228,9 @@ def main():
         ok = retirement_self_test() and ok
         ok = pack_source_self_test() and ok
         ok = restored_backup_self_test() and ok
+        ok = chain_end_self_test() and ok
+        ok = sequence_self_test() and ok
+        ok = range_self_test() and ok
         ok = retention_policy_self_test() and ok
         ok = evidence_v2_self_test() and ok
         ok = evidence_package_self_test() and ok
@@ -26665,7 +29250,7 @@ def main():
 
     if not args.manifest:
         parser.error("--manifest plus one of --bucket / --s3-bucket / --records is required (or use --self-test)")
-    if not (args.bucket or args.records or args.s3_bucket) and not is_system_package_manifest(args.manifest):
+    if not (args.bucket or args.records or args.s3_bucket) and is_system_package_manifest(args.manifest) is False:
         parser.error("--manifest plus one of --bucket / --s3-bucket / --records is required (or use --self-test); "
                      "a system package needs --manifest alone")
     if (args.s3_root or args.s3_region or args.s3_endpoint) and not args.s3_bucket:
@@ -26687,8 +29272,8 @@ def main():
         parser.error("--conditions-acceptance needs --conditions-sha256")
     if args.require_through is not None and args.require_through < 0:
         parser.error("--require-through must be a sequence number (0 or more)")
-    if args.witness and not Path(args.witness).exists():
-        parser.error(f"--witness {args.witness}: no such file or directory")
+    if args.witness is not None and not (args.witness and path_exists(args.witness)):
+        parser.error(f"--witness {args.witness!r}: no such file or directory")
     if args.witness_key and not args.witness:
         parser.error("--witness-key needs --witness")
     try:
@@ -26724,22 +29309,28 @@ def main():
             parser.error("--export-records needs a directory other than --records")
 
     manifest_path = Path(args.manifest)
-    if not manifest_path.exists():
+    if not path_exists(manifest_path):
         print(f"ERROR: manifest not found at {manifest_path}", file=sys.stderr)
         sys.exit(1)
 
     # The signature covers these exact bytes, so read them once and parse
     # the same buffer.
-    manifest_bytes = manifest_path.read_bytes()
     try:
+        manifest_bytes = manifest_path.read_bytes()
         manifest = json.loads(manifest_bytes)
+    except OSError as exc:
+        print(f"ERROR: the manifest cannot be read: {exc}", file=sys.stderr)
+        sys.exit(EXIT_FAIL)
+    except RecursionError:
+        print("ERROR: the manifest is nested too deep to be read", file=sys.stderr)
+        sys.exit(EXIT_FAIL)
     except ValueError as exc:
         print(f"ERROR: manifest is not valid JSON: {exc}", file=sys.stderr)
         sys.exit(EXIT_FAIL)
 
     witness_outcome = None
 
-    def finish(code, records=None, signature_status=None):
+    def finish(code, held=None, signature_status=None, reached=False):
         """Exit with `code`, first writing the receipt when --receipt asks."""
         if args.receipt:
             if args.witness and witness_outcome is None:
@@ -26748,8 +29339,8 @@ def main():
             else:
                 outcome = witness_outcome
             receipt = verification_receipt(
-                code, manifest, manifest_bytes, records or {}, signature_status, outcome, args.require_through,
-                args.allow_unsigned, witness_pins, [s.partition('=')[0] for s in args.tsa_root],
+                code, manifest, manifest_bytes, held or {}, signature_status, outcome, reached,
+                args.require_through, args.allow_unsigned, witness_pins, [s.partition('=')[0] for s in args.tsa_root],
                 Path(__file__).read_bytes())
             try:
                 write_receipt(args.receipt, receipt)
@@ -26761,6 +29352,16 @@ def main():
     if not isinstance(manifest, dict):
         print("ERROR: manifest is not a JSON object", file=sys.stderr)
         sys.exit(EXIT_FAIL)
+    if manifest.get('kind') == MANIFEST_KIND_SYSTEM:
+        # These are not passed on to the chain packs. `--require-through 0`
+        # asks for something too.
+        given = {o: getattr(args, o) for o in ('receipt', 'require_through', 'witness')}
+        of_one_chain = [o for o, value in given.items() if value is not None and value != []]
+        if of_one_chain:
+            print(f"ERROR: {', '.join('--' + o.replace('_', '-') for o in of_one_chain)}: read for one chain, not for "
+                  f"a system package. Verify each chain pack under {SYSTEM_SCOPES_DIR}/ on its own with it.",
+                  file=sys.stderr)
+            sys.exit(EXIT_CANNOT_EVALUATE)
     version_error = (manifest_schema_version_error(manifest) or manifest_storage_layout_error(manifest)
                      or manifest_evidence_class_error(manifest) or manifest_content_error(manifest)
                      or manifest_retirements_error(manifest) or manifest_v2_error(manifest))
@@ -26768,10 +29369,6 @@ def main():
         print(f"ERROR: {version_error}", file=sys.stderr)
         finish(EXIT_CANNOT_EVALUATE)
     if manifest.get('kind') == MANIFEST_KIND_SYSTEM:
-        if args.receipt:
-            print("ERROR: --receipt describes one chain; a system package writes no receipt. Verify each chain "
-                  "pack under scopes/ on its own for one.", file=sys.stderr)
-            sys.exit(EXIT_CANNOT_EVALUATE)
         sys.exit(verify_system_package(manifest_path, manifest, args, attestation_pins, chain_keys))
     if manifest.get('schema_version') == MANIFEST_V2:
         print(chain_scope_line(manifest))
@@ -26779,7 +29376,6 @@ def main():
         print(f"EVIDENCE CLASS: {manifest['evidence_class']} ({EVIDENCE_CLASSES[manifest['evidence_class']]}).")
     # What the pack claims to hold; anchors are judged against it.
     claim_status = check_claim(manifest)
-    claim_status = combine_with_anchor_status(claim_status, required_coverage_status(manifest, args.require_through))
     # Where the records come from and what the generator observed about
     # that store; on every verdict line.
     source_status = check_source(manifest)
@@ -26825,8 +29421,10 @@ def main():
 
     if args.records:
         try:
-            fetch = local_fetcher(args.records)
-        except (FileNotFoundError, ValueError) as exc:
+            # Under a hash_version this verifier does not support no record is read.
+            reads = manifest.get('hash_version', '') in SUPPORTED_HASH_VERSIONS or not Path(args.records).exists()
+            fetch = local_fetcher(args.records) if reads else None
+        except (OSError, RecursionError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             sys.exit(1)
         print(f"Offline verification: records from {args.records}")
@@ -26892,8 +29490,17 @@ def main():
     # What no key could check among the record signatures, or None.
     unchecked_signatures = None
     signatures = {}
+    # sequence -> hash of each record the walk read, and of each it verified.
+    # What the pack holds and how far it reaches is read from these and from
+    # stored_seqs, never from the range the manifest claims.
+    held_hashes = {}
+    verified_hashes = {}
+    # The sequences of the records the pack holds, read or not. None until the
+    # walk looks for them.
+    stored_seqs = None
+    required_status, held_range, range_gap = PASSED, PASSED, None
     stripped_problems = []
-    records_dir = Path(args.records) if args.records and Path(args.records).is_dir() else None
+    records_dir = signed_heads_root(args.records)
     if hash_version not in SUPPORTED_HASH_VERSIONS:
         print(
             f"ERROR: This reproducer supports hash_version {SUPPORTED_HASH_VERSIONS}. "
@@ -26902,18 +29509,37 @@ def main():
         )
         chain_status = CANNOT_EVALUATE
         anchor_status = CANNOT_EVALUATE
+        if args.witness:
+            print(WITNESS_NOT_JUDGED)
     else:
         receipts = {}
+        stored_seqs = set()
         passed = verify_manifest_with(fetch, manifest, require_manifest_hash=signed, holders=holders,
                                       receipts_out=receipts, records_out=pack_full_records,
                                       stripped=stripped, cannot_evaluate_out=stripped_problems,
                                       stubs=manifest_stubs(manifest), chain_keys=evidence_keys.walk_keys(),
-                                      signatures_out=signatures, retired_out=retired, answers_out=answers,
+                                      signatures_out=signatures, retired_out=retired, retirements_later=True, answers_out=answers,
                                       retention_policies=retention_policies, policy_keys=policy_keys,
                                       reader_keys=evidence_keys.gateway_keys.values(),
                                       chain_keys_label=('the keys the attestations name'
-                                                        if evidence_keys.mode == 'attested' else None))
+                                                        if evidence_keys.mode == 'attested' else None),
+                                      verified_out=verified_hashes, held_out=held_hashes,
+                                      stored_out=stored_seqs)
+        # Whether the records passed: a policy copy the reader supplied says nothing of them.
+        walk_passed = signatures.get('records_passed', passed)
+        held_range, range_gap = range_status(manifest, stored_seqs)
         unchecked_signatures = signatures['walk'].unchecked_reason()
+        # The control-plane chain a 1.3 pack carries, then each decision
+        # receipt's anchor against it. A receipt whose anchor did not verify is
+        # not a verified record below.
+        if 'control_plane' in manifest or manifest.get('schema_version') == '1.3':
+            print()
+            unanchored = set()
+            passed = verify_control_plane_section(manifest, receipts, control_plane_fetch,
+                                                  records_out=control_plane_records,
+                                                  not_verified_out=unanchored) and passed
+            for seq in unanchored:
+                verified_hashes.pop(seq, None)
         # The gateway evidence key: attestations, evidence-key seals, signed
         # heads and the manifest signature. A pack with none of them, checked
         # without --attestation-key, keeps the record-signature check above.
@@ -26921,15 +29547,18 @@ def main():
                 or load_head_signatures(records_dir)):
             print()
             evidence_status, gateway_signature, gateway_verdict = evaluate_gateway_evidence(
-                manifest, evidence_keys, signatures['walk'], pack_full_records, records_dir)
+                manifest, evidence_keys, signatures['walk'], pack_full_records, records_dir, held=held_hashes,
+                stored=stored_seqs, verified=verified_hashes, retired=retired)
             if gateway_signed:
                 signature_status = gateway_signature
-        # The control-plane chain a 1.3 pack carries, then each
-        # decision receipt's anchor against it.
-        if 'control_plane' in manifest or manifest.get('schema_version') == '1.3':
-            print()
-            passed = verify_control_plane_section(manifest, receipts, control_plane_fetch,
-                                                  records_out=control_plane_records) and passed
+        # A retirement receipt whose key failed there retires nothing.
+        drop_after_failed_receipts(verified_hashes, retired)
+        if retired:
+            print(retirements_line(retired))
+        # After the evidence keys: a record whose key no attestation covers is
+        # not verified, and the pack does not reach it.
+        required_status = required_coverage_status(stored_seqs, verified_hashes, walk_passed, args.require_through,
+                                                   in_range=held_range != FAILED)
         chain_status = PASSED if passed else FAILED
         # The evidence mode at each boot in the pack, and every change.
         mode_status, mode_lines = evidence_mode_findings(manifest, pack_full_records)
@@ -26941,15 +29570,22 @@ def main():
         if stripped_problems and chain_status == PASSED:
             chain_status = CANNOT_EVALUATE
         print()
-        anchor_status = verify_anchors(manifest, fetch, anchor_source, tsa_roots.get, record_times, retired=retired)
+        anchor_status = verify_anchors(manifest, fetch, anchor_source, tsa_roots.get, record_times, retired=retired,
+                                       last_held=max(stored_seqs, default=-1))
         # The pack against the heads its gateway's control plane witnessed.
         if args.witness:
             print()
-            if chain_status == CANNOT_EVALUATE:
-                print("NOTICE: --witness was not judged: the pack's records could not be evaluated")
+            # The records alone decide this: a control-plane section that failed
+            # says nothing of them.
+            if walk_passed and any(seq is not None for seq, _ in stripped_problems):
+                print(WITNESS_NOT_JUDGED)
             else:
-                witness_outcome = judge_witness(args.witness, manifest, pack_full_records, witness_pins,
-                                                tsa_roots.get, evidence_keys, retired=retired)
+                witness_outcome = judge_witness(args.witness, manifest, held_hashes, witness_pins,
+                                                tsa_roots.get, evidence_keys, retired=retired, stored=stored_seqs,
+                                                verified=verified_hashes)
+    # The pack against the closing entry it ships, if any.
+    end_status, missing_at_end = check_chain_end(manifest, beside(manifest_path, CHAIN_FINALIZED_FILE).parent, stored_seqs,
+                                                 verified_hashes)
     # The backup and the restore test a restored-backup pack was read from.
     restored_status = check_restored_backup(manifest, pack_full_records)
     count = len(manifest.get('events', []))
@@ -26974,7 +29610,9 @@ def main():
         combine_with_anchor_status(combine_with_anchor_status(combine_with_anchor_status(chain_status, claim_status),
                                                               source_status), anchor_status),
         evidence_status or PASSED), witness_status), combine_with_anchor_status(
-            restored_status, CANNOT_EVALUATE if unchecked_signatures else PASSED)), signature_status,
+            combine_with_anchor_status(combine_with_anchor_status(restored_status, end_status),
+                                       combine_with_anchor_status(held_range, required_status)),
+            CANNOT_EVALUATE if unchecked_signatures else PASSED)), signature_status,
         bool(args.allow_unsigned))
     # The OCSF export beside the pack. Its verdict
     # combines with the pack's by the same precedence (1 > 2 > 4 > 3 > 0).
@@ -27036,6 +29674,11 @@ def main():
             print(f"\nFAIL: chain-head anchor verification failed (see above).{label}", file=sys.stderr)
         if claim_status == FAILED:
             print(f"\nFAIL: the manifest's claim contradicts the manifest (see above).{label}", file=sys.stderr)
+        if held_range == FAILED:
+            print(f"\nFAIL: the pack holds records outside the range its manifest states (see above).{label}",
+                  file=sys.stderr)
+        if end_status == FAILED:
+            print(f"\nFAIL: the closing entry in the pack does not match the pack (see above).{label}", file=sys.stderr)
         if source_status == FAILED:
             print(f"\nFAIL: the manifest's source section contradicts the manifest (see above).{label}",
                   file=sys.stderr)
@@ -27074,18 +29717,33 @@ def main():
     elif code == EXIT_CANNOT_EVALUATE and conditions_status == CANNOT_EVALUATE and chain_status != CANNOT_EVALUATE:
         print(f"\nCANNOT EVALUATE: the customer-conditions verdict cannot be evaluated from this pack "
               f"(see above).{label}", file=sys.stderr)
+    elif code == EXIT_CANNOT_EVALUATE and end_status == CANNOT_EVALUATE and chain_status != CANNOT_EVALUATE:
+        print(f"\nCANNOT EVALUATE: the closing entry in the pack could not be judged (see above).{label}",
+              file=sys.stderr)
     elif code == EXIT_CANNOT_EVALUATE:
         print(f"\nCANNOT EVALUATE: this verifier does not support part of this pack (see above).{label}",
               file=sys.stderr)
     elif code == EXIT_COVERAGE_NOT_ESTABLISHED:
         if signature_status != PASSED:
             print(f"\n{UNSIGNED_NOTICE}")
-        witness = ("a head the control plane witnessed" if witness_status == COVERAGE_NOT_ESTABLISHED
+        # The first of these that applies; each has its own line above.
+        if range_gap:
+            why = range_gap
+        elif end_status == COVERAGE_NOT_ESTABLISHED:
+            why = "the closing entry in this pack " + (
+                f"counts {missing_at_end} record(s) after the pack's last one" if missing_at_end
+                else "does not count the pack's last records")
+        elif witness_status == COVERAGE_NOT_ESTABLISHED and not witness_outcome.after:
+            why = "no witnessed head that counts could be compared with a record of this pack"
+        elif COVERAGE_NOT_ESTABLISHED in (witness_status, evidence_status, anchor_status):
+            why = ("a head the control plane witnessed" if witness_status == COVERAGE_NOT_ESTABLISHED
                    else "a chain head the gateway signed" if evidence_status == COVERAGE_NOT_ESTABLISHED
-                   else "a verified anchor")
-        print(f"\nINTEGRITY OK, COVERAGE NOT ESTABLISHED: all {count} events verified{stubbed}, but {witness} "
-              f"shows the chain went on past the head this pack claims (see above). This is not a "
-              f"tampering verdict.{label}", file=sys.stderr)
+                   else "a verified anchor") + " shows the chain went on past the pack's last record"
+        else:
+            why = f"the pack does not reach seq={args.require_through}, which you required (--require-through)"
+        verified = f"all {count} events verified{stubbed}, but " if count else ''
+        print(f"\n{'INTEGRITY OK, ' if count else ''}COVERAGE NOT ESTABLISHED: {verified}{why} (see above). This is "
+              f"not a tampering verdict.{label}", file=sys.stderr)
     elif signature_status == PASSED:
         print(f"\nOK: all {count} events verified{stubbed}, and the manifest signature verified.{label}")
         if gateway_verdict:
@@ -27101,7 +29759,8 @@ def main():
                 f"is unsigned. Pass --allow-unsigned to accept an unsigned pack.{label}",
                 file=sys.stderr,
             )
-    finish(code, pack_full_records, signature_status)
+    finish(code, held_hashes, signature_status,
+           reached=code in (EXIT_OK, EXIT_UNSIGNED) and all(seq in verified_hashes for seq in stored_seqs or ()))
 
 
 if __name__ == '__main__':
