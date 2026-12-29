@@ -10,13 +10,14 @@ v2, the per-record and segment storage layouts, pack manifest
 `schema_version` 1.0 through 1.6 and 2.0, the control-plane chain a 1.3 manifest carries, the per-tenant
 pack signature, the local-chain and restored-backup evidence classes
 (§6.5), the manifest's coverage claim (§6.7) and list of evidence modes
-(§6.8), the retirements ledger of a 1.6 manifest (§6.11), the manifest's
+(§6.8), the retirements ledger (§6.11), the manifest's
 source section (§6.12), the signed retention policy a retirement names
-(§6.13), the export copy a pack can be checked against (§9), the
+(§6.13), a chain's closing entry (§6.14), the export copy a pack can be
+checked against (§9), the
 customer-conditions verdict (§10), record signatures (§11), the gateway
 evidence key (§12), evidence format v2 with its chain packs and AI system
 packages (§13) and monthly evidence packages (§14), as read by
-`verify-pack.py` 0.32.0. A chain written before the
+`verify-pack.py` 0.33.0. A chain written before the
 segment rollout is per-record, and its packs carry manifest 1.0 or 1.1.
 
 ## 1. Records
@@ -85,10 +86,12 @@ concludes:
 | The ranges cover every listed sequence, with no hole | Pass |
 | Two objects hold the sequence with byte-identical records | Pass, with `WARN seq=<n>: segment_overlap` naming both objects. The record is verified once. |
 | Two objects hold the sequence with different bytes | Fail (exit 1): `segment_fork`, naming both objects |
+| The records are given as one file, and it holds two copies, with different content, of a sequence the manifest lists (0.33.0) | Fail (exit 1) |
+| The records are given as one file, a JSON object that names its list `records` more than once (0.33.0) | Fail (exit 1) |
 | A segment body that does not end in a line feed, or does not hold exactly the number of records its name says | Fail (exit 1) at every sequence the name covers: the segment is malformed |
 | A sequence the manifest lists and no object holds | Fail (exit 1): missing record |
-| **Gap:** no object holds a sequence, and later objects exist | Fail (exit 1) at the first record after the hole, which does not link to the last record before it (§2) |
-| **Truncation:** the ranges cover a contiguous prefix and stop early | Pass on the records present, for a manifest that lists those records. The shortfall against the chain's final length is a completeness finding, not an integrity one (§8). |
+| **Gap:** no object holds a sequence before or between the records the manifest lists, and neither a window's start (§6.7) nor a retirement receipt (§6.11) accounts for it | Fail (exit 1), naming the missing sequences (§2). When the manifest does not list the missing records, the first record after the hole fails too when its link can be checked and names no hash the pack gives the last record before it, nor the genesis hash when there is none |
+| **Truncation:** the ranges cover a contiguous prefix and stop early | Pass on the records present, for a manifest that lists those records. The shortfall against the chain's final length is a completeness finding, not an integrity one (§8). A manifest whose range goes past the last record is coverage not established (exit 4, §6.7) |
 
 A chain in a write-once bucket begins at sequence `0` on every proxy
 instance start and runs until that instance stops. Different instances write
@@ -146,9 +149,36 @@ attribution envelope (§13.1).
 A verifier walks the records in sequence order, recomputes each
 `event_hash`, checks it against the stored value, and checks the stored
 `previous_hash` against the hash it recomputed for the preceding record
-(genesis for the first). Any mismatch is a failure at that sequence number.
-A missing sequence number is a failure, never a skip. A record whose
+(genesis for the first; §6.7 says how a pack that starts inside its chain is
+read). Any mismatch is a failure at that sequence number. A record whose
 `schema_version` or `event_kind` the verifier does not know is a failure.
+
+**A missing sequence number is a failure, never a skip (0.33.0).** The first
+record is at sequence 0, and every later one is at the sequence before it plus
+one, for full records and for hash-only stubs (§6.6). For sequences before or between
+the records the manifest lists, the verifier prints
+`FAIL seq=<a>..<b>: <n> record(s) missing` and the reason; for a record the manifest lists
+and the pack does not hold, `FAIL seq=<n>: record fetch error: …`. Both exit 1.
+Two things pass: the
+start of a window that starts inside its chain (§6.7), and a range that the
+retirement receipts account for (§6.11). A record must also state, as its own
+`sequence_number`, the sequence its manifest entry gives it. A sequence the
+manifest lists more than once fails (exit 1).
+
+The links alone do not show a gap. Someone who can seal the record after the gap
+again can link it to the record before the gap. For a hash-only stub it is enough
+to change the `previous_hash` it states, because its hash is never recomputed
+(§6.6).
+
+**What an unsigned pack alone does not show.** Such a pack can pass in three
+cases. Its last records were taken out and its range was lowered with them: that
+changes no signature (§11) of the records that are left. Someone who can
+rewrite the chain took records out of the middle, gave the later ones new numbers
+and sealed them again. Its first records were taken out and its claim was changed
+to a window (§6.7). The first two do not pass when a head that counts (§6.9), witnessed
+before the change, is at the first record taken out, or later. A hash-only stub at that head
+can still pass: the verifier compares the hash the stub states, which nothing
+recomputes (§6.6).
 
 ## 3. Byte encoding of preimage fields
 
@@ -1178,7 +1208,7 @@ and its scope, or describes an AI system package:
   "content": "stripped",                              … present on 1.5; on 2.0 when the pack of a v2 chain is stripped, §6.6 …
   "removed_fields": [ … ],                            … present with content, §6.6 …
   "stubs": [ … ],                                     … optional with content, §6.6 …
-  "retirements": [ … ],                               … present on 1.6 only, §6.11 …
+  "retirements": [ … ],                               … present on 1.6 and on the 2.0 of one chain, §6.11 …
   "source": { … },                                    … optional, §6.12 …
   "events": [
     {
@@ -1202,11 +1232,19 @@ and its scope, or describes an AI system package:
 `hash_version` names the version of the 15-field base layout (`"v1"`); the
 per-record `schema_version` selects the suffix. `events[]` carries
 identification and hash fields only: no prompt, response or payload content
-ever appears in a manifest.
+ever appears in a manifest. When `hash_version` is one the verifier does not support, it reads
+no record, signed head or witness file, so no verdict on them in this document applies: the run
+exits 2, unless another check gives 1 (§7.3).
 
 A verifier treats the manifest's `recomputed_event_hash` as a claim to check,
 not as truth: it recomputes from the record bytes and reports disagreement
 with the manifest as a failure.
+
+`stored_event_hash` states the `event_hash` the record carries. From 0.33.0 the
+verifier compares the two, and an entry that states another value fails at that
+sequence (exit 1). `null` is another value. An entry without the member, or with
+an empty string, states nothing, and nothing is compared. The rule is the same
+for the entries of the control-plane chain (§6.3) and of hash-only stubs (§6.6).
 
 ### 6.1 Chain-head anchors (manifest 1.1 and later)
 
@@ -1216,6 +1254,9 @@ back-date a rewritten chain. A proxy that writes its chain to a write-once
 store therefore anchors the chain head periodically with RFC 3161 timestamp
 tokens from independent timestamp authorities (witnesses). The witness sees
 only a 32-byte digest and a nonce, never a record.
+
+The manifest's `prefix` names the pack's chain. A manifest without one is read as
+that of the chain stored at `audit/`, whose name is `legacy-flat` (0.33.0).
 
 **Statement.** An anchor statement is JCS (RFC 8785) JSON with exactly these
 fields, `heads` sorted by chain name with no chain repeated:
@@ -1417,11 +1458,12 @@ links to the genesis hash of §2.
 |---|---|
 | `chain_family` is not `control-plane`, `prefix` is not `control-plane/`, `hash_version` is not `v1`, `genesis_hash` is not the §2 value, or `events[].sequence` is not `0, 1, …` in order | Fail (exit 1) |
 | A record that cannot be read, parsed, or whose `schema_version` is not `v1` | Fail (exit 1) at that sequence; the walk continues |
-| The record's `sequence_number` is not the entry's; its recomputed hash differs from its stored `event_hash` or from the entry's `recomputed_event_hash`; the entry's `event_id` is not the record's | Fail (exit 1) at that sequence |
+| The record's `sequence_number` is not the entry's; its recomputed hash differs from its stored `event_hash` or from the entry's `recomputed_event_hash`; the entry states another `stored_event_hash` (§6, 0.33.0); the entry's `event_id` is not the record's | Fail (exit 1) at that sequence |
 | `previous_hash` is not the hash of the record before it (genesis for sequence 0) | Fail (exit 1): chain break |
 | A record after one that failed, whose link could not be checked | Not verified: a `WARN` names it, and the chain's verdict is already Fail |
+| `events` is empty, or ends before the chain did | No finding on the exit code: the section does not say how many records the chain held. For an empty list the line says that none was checked |
 
-A pass prints `CONTROL-PLANE OK` with the record count. Each decision
+A pass over at least one record prints `CONTROL-PLANE OK` with the record count. Each decision
 receipt (§4.3) whose `cp_anchor_event_id` is the `event_id` of a verified
 control-plane record must carry that record's `event_hash` as
 `cp_anchor_event_hash`; a disagreement fails verification. A receipt naming
@@ -1585,8 +1627,10 @@ are removed with their sealed digests kept: the walk recomputes the hash
 that covers them, and that is all a stripped pack shows of them. A record that cannot be stripped and still verify, because
 its hash or a sealed digest covers a personal identifier
 (`auth_session.user_email`), ships as a **hash-only stub**: a JSON object
-holding exactly `sequence_number`, `event_hash`, `previous_hash` and
-`schema_version`, nothing of the body, listed in the manifest:
+holding the record's `sequence_number`, `event_hash`, `previous_hash` and
+`schema_version`, nothing of the body, listed in the manifest. The stub of a
+record without `schema_version` has none. The verifier reads the member of a stub
+only to tell a v2 record from a v1 one:
 
 ```json
 "stubs": [
@@ -1607,7 +1651,7 @@ names only sequences in `events[]`.
 | `content` is not `stripped`, `removed_fields` is not exactly the set above, `stubs` is malformed or names an unknown reason, a manifest carries some of the three keys without `content` and `removed_fields`, or any of the three appears on a manifest other than 1.5 and the 2.0 of one v2 chain | Cannot evaluate (exit 2) |
 | The pack is read with `--bucket` or `--s3-bucket` | Cannot evaluate (exit 2): the bucket holds the full records, which are not what the manifest describes |
 | A record (or stub) still carries a removed field, a non-null `auth_session.user_email`, or a sealed value outside its class | Cannot evaluate (exit 2) at that sequence, after the walk; a chain failure outranks it |
-| A stub holds a member other than the four, lacks one, names another sequence, names v2 in an earlier chain or an earlier version in a v2 chain (0.32.0), or its `event_hash` differs from the entry's `stored_event_hash` or `recomputed_event_hash` (on a signed pack the entry must carry `recomputed_event_hash`) | Fail (exit 1) at that sequence |
+| A stub holds a member other than the four, lacks one of the first three, has an `event_hash` or a `previous_hash` that is not 64 lowercase hex characters or a `sequence_number` that is not an integer (0.33.0), names another sequence, names v2 in an earlier chain or an earlier version in a v2 chain (0.32.0), or its `event_hash` differs from the entry's `stored_event_hash` (§6) or from the `recomputed_event_hash` it carries, where `null` is another value and an empty string states none (on a signed pack the entry must carry one) | Fail (exit 1) at that sequence |
 | A stub's `previous_hash` does not link to the record before it, or the record after it does not link to the stub's `event_hash` | Fail (exit 1): chain break |
 | A stub whose `reason` is `unreadable_record` | Fail (exit 1): the stub stands for a record that does not parse, and nothing attests its hash |
 
@@ -1644,11 +1688,49 @@ claim:` with the reason when the claim contradicts the manifest.
 | Finding | Verdict |
 |---|---|
 | An explicit claim whose bounds differ from `from_sequence` and `to_sequence` | Fail (exit 1) |
-| An explicit `chain_to_head` claim with `from_sequence` other than 0, unless the manifest is 1.6 and `from_sequence` is one past the prefix its retirements ledger retired from sequence 0 (§6.11) | Fail (exit 1) |
+| An explicit `chain_to_head` claim with `from_sequence` other than 0, unless the manifest carries a retirements ledger and `from_sequence` is one past the prefix its retirements ledger retired from sequence 0 (§6.11) | Fail (exit 1) |
 | A `local-chain-not-write-once` pack that claims `interval` | Fail (exit 1): relabelling such a pack as a window would stop a later anchor from being judged |
 | An unknown scope, missing or extra keys, or a bound that is not a non-negative integer | Cannot evaluate (exit 2) |
-| `chain_to_head`, and a verified anchor that the manifest does not list, found next to the records, names this chain at a sequence N after the pack's last record | Coverage not established (exit 4) |
+| `chain_to_head`, and a verified anchor that the manifest does not list, found next to the records, names this chain at a sequence N after the pack's last record and after `to_sequence` | Coverage not established (exit 4) |
+| `chain_to_head`, and such an anchor at a sequence inside the manifest's range whose record cannot be fetched or read, and is in no retired range (§6.11) | Fail (exit 1): `FAIL anchor seq=N: …` |
+| A record in the pack before `from_sequence` or after `to_sequence` (0.33.0) | Fail (exit 1): `FAIL range: …` |
+| The pack's last record is before `to_sequence`, or the manifest lists no records and its retirements ledger, if any, names no receipt (0.33.0) | Coverage not established (exit 4), whatever the scope |
+| `from_sequence` or `to_sequence` that is not a non-negative integer, or only one of the two missing or `null` (0.33.0) | Cannot evaluate (exit 2) |
+| Neither `from_sequence` nor `to_sequence`, or both `null`, and no `claim` | With records, NOTICE: the manifest does not say which sequences the pack covers. With none, coverage is not established (exit 4) |
 | `interval`, and an unlisted anchor after the pack's last record | Not judged: `NOTICE: <n> anchor(s) outside this pack's window <from>..<to> were not judged` |
+
+**The range and the records (0.33.0).** `from_sequence` and `to_sequence` say
+what the pack should hold. The verifier compares them with the records in the
+pack. A record is in the pack when the manifest lists it and it is stored, also
+when it does not parse or states another sequence. When the last record is before
+`to_sequence`, the verifier prints `COVERAGE NOT ESTABLISHED through seq=<to>: the
+manifest says the pack covers seq=<from>..<to>, and its last record is
+seq=<last>. …` with the sequences that are not in the pack. That is exit 4, unless
+another finding makes the run exit 1 or 2 (§7.3). The pack
+may have been asked for more than the chain held, or its last records may have
+been removed; nothing in the pack says why. Ask for a pack whose range ends at the chain's
+last record.
+
+A pack whose manifest lists no records, and whose range can be read or is absent, is exit 4 for its
+range too, with or without `--allow-unsigned`. When its retirements ledger names a receipt, that record is
+missing and the pack fails (exit 1, §6.11). A record the manifest lists and the pack does not hold fails
+(exit 1).
+
+**A window that starts inside its chain (0.33.0).** The first record of an
+`interval` pack whose `from_sequence` is greater than 0 links to a record the
+pack does not hold. When the manifest carries no retirements ledger, or is a 2.0
+manifest whose ledger is empty, and that first record is at `from_sequence` and
+links to a record hash, the verifier takes the link the record states, prints
+`NOTICE seq=<n>: this pack starts here, inside its chain. …`, and checks the
+record itself and every later link as usual. When the record links to the chain's genesis, as only sequence 0
+does, the pack fails (exit 1). In any other `interval` pack the ledger has to
+account for the records before the first one (§6.11).
+
+An unsigned pack whose first records were taken out, and whose claim was changed
+to `interval` from the first record left, verifies in the same way: it can pass (exit
+0 with `--allow-unsigned`), with that `NOTICE`. Verifier 0.32.0 fails it, and every
+other window whose first link was not checked, at the first record (exit 1). A
+`local-chain-not-write-once` pack fails, as the table says.
 
 Anchors are read on manifest 1.1 and later (§6.1); a 1.0 manifest has
 none. An anchor after a `chain_to_head` pack's last record is judged on its
@@ -1665,7 +1747,7 @@ Coverage not established is neither a pass nor a tampering verdict. Every
 record verified, but a timestamp authority saw the chain at sequence N and
 the pack stops before N. The pack may have been built before that head, the
 records after its last one may have been removed, or the anchor may name
-another gateway's chain of the same name; nothing in the pack can say which.
+another gateway's chain of the same name; nothing in the pack says which.
 The verifier prints
 
 ```
@@ -1680,21 +1762,23 @@ claim that names a different head is still a failure (exit 1, §6.1).
 **`--require-through SEQ`.** The claim is in the manifest, which a local-chain
 pack does not sign. A reader who knows from another source how far the chain
 had reached (for example the head the gateway reported to its control plane)
-passes it with `--require-through SEQ`. The option compares SEQ with the
-manifest's `to_sequence`, whatever the manifest claims. A pack whose
-`to_sequence` is before SEQ prints `COVERAGE NOT ESTABLISHED through
-seq=SEQ: the pack's last record is seq=M, before the sequence you required
-(--require-through)` and exits 4; one whose `to_sequence` is at or after SEQ
-prints `COVERAGE: the pack reaches seq=M, at or after the required
-seq=SEQ`. The option does not itself establish that the pack's records reach
-`to_sequence`; that is the chain check's finding for the records the
-manifest lists.
+passes it with `--require-through SEQ`. The option compares SEQ with the last
+record up to which the verifier verified every record itself, whatever the
+manifest claims. A hash-only stub (§6.6) that passes its checks counts, with the
+hash it states. When that record is at or after SEQ, the verifier prints
+`COVERAGE: the pack reaches seq=M, at or after the required seq=SEQ`. When it is
+before SEQ, it prints `COVERAGE NOT ESTABLISHED through seq=SEQ: the pack's last
+record is seq=M, before the sequence you required (--require-through)`. When a
+later record was not verified in full, the line says `the pack's records were
+verified only up to seq=M`. When the first one was not, or the pack holds
+none, the line says that. The finding is exit 4, and ranks with the pack's others
+as in §7.3. A pack whose records do not verify as the verifier walks its chain
+reaches nothing, and neither does one with a
+record outside the range its manifest states: the line says which, and the exit
+code is 1, the one of that finding.
 
-In this release the closing exit-4 line, `INTEGRITY OK, COVERAGE NOT
-ESTABLISHED: … a verified anchor shows the chain went on past the head this
-pack claims …`, mentions a verified anchor even when only `--require-through`
-caused the result. In that case the `COVERAGE NOT ESTABLISHED through
-seq=SEQ` line above it names the cause, and no anchor need have verified.
+Verifier 0.32.0 compares SEQ with the manifest's `to_sequence`. It passes a pack
+whose last records were taken out of it and of `events[]`, when the range was kept.
 
 ### 6.8 Evidence modes
 
@@ -1808,17 +1892,22 @@ not counted. A head's `signed_head` is checked when the reader pins the
 gateway's key (`--gateway-key`) or the pack carries attestations
 (`--attestation-key`); it never makes a head count on its own.
 
+The pack's first and last record are the ones in the pack, whatever range the
+manifest states, and also when it states none (0.33.0). A head at a hash-only stub
+(§6.6) is compared with the hash the stub states.
+
 **What a verifier checks** (`verify-pack.py --witness FILE` does all of these):
 
 | Finding | Verdict |
 |---|---|
+| The walk of the pack's records ends at cannot evaluate, for example because no key checked a retirement receipt or the `hash_version` is not known | The witness file is not judged; a `NOTICE` says so |
 | The file cannot be read, has no `witness-manifest.json`, or its manifest is outside the format | Cannot evaluate (exit 2) |
 | The pack names no gateway (no `proxy_id`, no `local-chain:<gateway>` bucket label), or another gateway than the file | Cannot evaluate (exit 2) |
 | A signature that does not verify under the pinned key, a key that is not pinned, or a `signing` member that disagrees with the signature | Fail (exit 1) |
 | A listed object that is missing, does not match its digest or path, a statement that is not canonical or names another head, gateway or chain, a token that does not verify, a `gen_time` that is not the token's, or a signed head that names another gateway, chain or head | Fail (exit 1) |
 | A counted head inside the pack whose record carries another `event_hash` | Fail (exit 1): the pack contradicts a witnessed head |
 | A counted head after the pack's last record, whatever the pack claims | Coverage not established (exit 4) |
-| No counted head for the pack's chain | Coverage not established (exit 4) |
+| No counted head for the pack's chain, or none that could be compared with a record of the pack: for example because each is before its first record (0.33.0) | Coverage not established (exit 4) |
 | A head that does not count, a head before the pack's first record, another chain of the gateway, a recorded contradiction | NOTICE |
 | A counted head at the last sequence of a range the walk read as retired, whose hash is not the one the covering receipt sealed (0.21.0) | Fail (exit 1): a contradiction |
 | Any other head inside a range the walk read as retired (§6.11) | NOTICE, never counted: neither coverage nor a contradiction |
@@ -1826,15 +1915,20 @@ gateway's key (`--gateway-key`) or the pack carries attestations
 
 A head in a retired range prints `NOTICE witness seq=<seq> (<basis>):
 retired under policy revision <R> (seq=<A>..<B>); not counted`, adding
-`(policy revision <R> not supplied)`, `(the policy check failed)` or
-`(policy not checked)` unless the receipt was checked against its signed
-policy (§6.13). It is never the head the pack is witnessed through. A file
+`(policy revision <R> not supplied)` or `(policy not checked)` unless the
+receipt was checked against its signed policy (§6.13). When the walk did not
+verify the receipt, or its policy check failed, the line says `called retired by
+the ledger, under policy revision <R> (receipt not verified)` instead (0.33.0). It is never the head the pack is witnessed through. A file
 whose only heads are retired establishes no coverage (exit 4), and the
 `WITNESS COVERAGE NOT ESTABLISHED` line counts them: `…; <n> witnessed
-head(s) are in retired spans, which no pack covers`.
+head(s) are in spans the ledger calls retired, which this pack does not hold`.
 
 A pass prints `WITNESS OK: chain <chain> matches <n> witnessed head(s)
-inside the pack, witnessed through seq=<seq> (<basis>, <time>)`. A witnessed
+inside the pack, witnessed through seq=<seq> (<basis>, <time>)`. When a head
+that counts names the `event_hash` a record states, and a check of that record did not pass,
+the line says that it was not verified in full, and is not `WITNESS OK` (0.33.0).
+When the record is a hash-only stub that passed its checks, the line and
+`WITNESS OK` say that its hash was not recomputed (0.33.0). A witnessed
 head shows that the gateway reported that head, or that a timestamp
 authority saw it, at that time; it does not show that the records behind it
 were kept. A pack that passes is tamper-evident against the witnessed heads,
@@ -1854,16 +1948,27 @@ example: `fixtures/witness/verification-receipt.v1.schema.json` and
 - the gateway: the witness file's `proxy_id` when it was bound to the pack,
   else the pack's own label;
 - the pack: the SHA-256 of its `manifest.json` (which lists every record's
-  hash), its id, evidence class, claim scope, record count and whether its
+  hash), its id, evidence class, claim scope, the number of records it lists and whether its
   signature verified;
-- each chain: its sequence bounds, the `event_hash` it ends at, the
-  `--require-through` value, the highest counted witnessed head, and whether
-  coverage was established;
+- each chain: the sequences of the first and the last record the walk of its chain read at the sequence the manifest lists, and
+  the `event_hash` the last one states (`null` when that is not a hash), all three
+  `null` when it read none, the
+  `--require-through` value, the highest counted witnessed head that is not before
+  the first record, at one that was not read, at one the pack does not hold between its first
+  and last record, inside a span the ledger calls retired, or at one that states no `event_hash`,
+  and `coverage`
+  (0.33.0; before, the bounds are the manifest's range);
 - the witness file: the SHA-256 of the file and of its manifest, its
   gateway, signature result and key, and the heads counted, matched, after
   the pack and not counted;
 - the options that change the verdict: `--allow-unsigned`, the pinned
   attestation keys and the witnesses given roots.
+
+`coverage` is `not_checked` without `--require-through` and `--witness`. It is
+`established` when the pack reaches what they ask for and the run exits 0 or 3,
+and `not_established` otherwise. A run that leaves a record signature unchecked exits 1
+or 2, so its receipt never says `established`, wherever the record is. A hash-only
+stub (§6.6) that passes its checks counts for `coverage`, with the hash it states.
 
 `verified_at` is the clock of the host that ran the verifier, and nothing in
 the receipt vouches for it. The receipt is unsigned: re-running the same
@@ -1891,9 +1996,13 @@ chain, each restating that record's sealed span:
 
 `sequence` and `recomputed_event_hash` are the receipt record's own
 coordinates. The other nine members must equal the same members of its
-`retention_retirement` payload. A `retirements` key on any other manifest
-version, or a 1.6 manifest whose `retirements` is not a list, is cannot
-evaluate (exit 2): a ledger is never ignored.
+`retention_retirement` payload.
+
+A manifest 2.0 of one chain (§13.2) carries the same ledger, and this section
+holds for it as for a 1.6 manifest. A `retirements` key on any other manifest, a
+2.0 system package included, is cannot evaluate (exit 2), and so is a 1.6
+manifest or a 2.0 of one chain whose `retirements` is not a list: a ledger is
+never ignored.
 
 The ledger fails the pack (exit 1, `FAIL retirements: …`) when it
 contradicts itself: an entry that does not hold exactly these eleven
@@ -1916,8 +2025,8 @@ the range (the genesis hash for a range from 0), each later entry's
 `first_previous_hash` must be the `last_event_hash` of the entry before it,
 and the record after the range must link to the last entry's
 `last_event_hash`. The verifier prints `RETIRED seq=A..B: N record(s) under
-K sealed retirement(s) (receipt seq=…), policy revision R; the receipts are
-checked after the walk`. Any other missing range fails: `FAIL seq=A..B: N
+K sealed retirement(s) (receipt seq=…), policy revision R, as the manifest's ledger
+says; the receipts are checked after the walk`. Any other missing range fails: `FAIL seq=A..B: N
 record(s) missing and no sealed retirement covers them exactly`, or the
 reason a covering receipt does not count.
 
@@ -1932,9 +2041,10 @@ The pack fails (exit 1, `FAIL retirement seq=N: …`) when:
 
 - the pack does not carry the receipt record: every pack carries every
   retirement record of its chain;
-- the receipt covers a gap the walk met but is after the pack's last record:
+- the receipt covers a gap the walk met but is after the last sequence the
+  manifest lists:
   a gap is retired only under a receipt the same walk verifies, and the
-  verifier never reads past a pack's last record, so a pack whose window
+  walk never reads past that sequence, so a pack whose window
   holds a retired gap runs through the receipt that covers it (0.21.0);
 - the receipt record's hash is not the entry's `recomputed_event_hash`, or
   the entry differs from the receipt in any of the nine restated members;
@@ -1950,14 +2060,19 @@ A `retention.retirement` record in the pack that the ledger does not name
 also fails. A receipt whose signature no key could check (no
 `chain_signing_started` in the pack, and neither `--chain-signing-key` nor
 `--attestation-key`) is cannot evaluate (exit 2): `CANNOT EVALUATE
-retirement seq=N: its record_sig was not checked …`. A retention rule this
+retirement seq=N: its record_sig was not checked …`. A receipt that a
+`NOT ATTESTED` line names (§12, §13.1) still allows its gap: that line fails nothing, so read it
+before you rely on the gap. A retention rule this
 verifier does not read is cannot evaluate too (§4.3). Failures outrank both.
 
 **Verdict.** A pack with retired ranges prints `RETIREMENTS: N record(s)
 retired under K sealed retirement(s), policy revision R; the retention
 policy was not checked`, and its verdict line adds `N earlier record(s)
 retired under K sealed retirement(s) under policy revision R (retired,
-policy not checked)`. When the reader supplies the signed policy (§6.13),
+policy not checked)`. When a receipt it uses did not verify,
+the line is `RETIREMENTS: the ledger calls N record(s) retired under K
+receipt(s), M of them not verified (see above), …` (0.33.0).
+When the reader supplies the signed policy (§6.13),
 both lines say instead how far it was checked. It never says the chain is
 complete. A
 `chain_to_head` claim (§6.7) on a 1.6 pack may start one past the prefix the
@@ -2261,6 +2376,53 @@ Before 0.23.0 a hold reached a span only through the receipt's own
 not fail the receipt. Before 0.27.0 a hold on `proxy` or `shadow` did not
 reach a v2 chain.
 
+### 6.14 Closing entry of a chain
+
+The closing entry of a chain states how many records were sealed in the chain. A pack may
+ship one as `chain-finalized.json`, beside `manifest.json`:
+
+```json
+{
+  "schema": "meilynx.chain-finalization.v1",
+  "chain_name": "<chain>",
+  "final_next_sequence": 28,
+  "finalized_at_utc": "2026-12-28T09:15:02.104233871+00:00",
+  "final_event_hash": "<64 lowercase hex>"
+}
+```
+
+- `final_next_sequence`: the entry counts the records 0 up to this number minus
+  one. `0` counts none.
+- `finalized_at_utc`: a time. The verifier does not check it.
+- `final_event_hash`: the `event_hash` of the last record the entry counts. The
+  member may be missing, and then only the count is compared. `null` is not a
+  hash, and is cannot evaluate.
+
+No signature covers the file. For a pack without it, this check prints nothing.
+Each chain pack that the verifier reads the records of in an AI system package (§13.3) is checked in the same way.
+
+The verifier (0.33.0 and later; `chain-finalization-v1` in
+`VERIFIER_CAPABILITIES`) compares `final_next_sequence` with the last record in
+the pack (§6.7), read or not. When it verified that record itself, it compares
+`final_event_hash` with the record's hash, never with what the manifest states for
+that record. For a hash-only stub (§6.6) that is the hash the stub states. The first
+row that applies is the finding on the chain's end, and its exit code ranks with
+the pack's others as in §7.3:
+
+| Finding | Verdict |
+|---|---|
+| Nothing named `chain-finalized.json` beside the manifest, nor, when the manifest is a link, beside the file it leads to | No finding, and no line |
+| `chain-finalized.json` is not a file (a directory, a link to nothing, or a link that cannot be followed), cannot be read, is not a JSON object, has another `schema`, a `final_next_sequence` that is not an integer from 0 to 2^64 - 1, or a `final_event_hash` that is `null` or anything else than 64 lowercase hex characters | Cannot evaluate (exit 2) |
+| `chain_name` is not the chain of the manifest's `prefix`, or the prefix names no chain | Fail (exit 1): `FAIL chain end: …` |
+| The verifier does not support the manifest's `hash_version`, so it read no record | `CANNOT EVALUATE chain end: …` (exit 2), wherever the pack ends |
+| The pack ends before the last record the entry counts | Coverage not established (exit 4): `RECORDS MISSING: the closing entry in this pack states <n> record(s) for chain <chain>, …` gives how many records the entry counts after the pack's last one, and their sequences |
+| The pack goes on after the last record the entry counts | Coverage not established (exit 4) |
+| The pack ends where the entry says, and the verifier did not verify its last record in full: a check of the record failed (for example its hash, link, content or signature, or its place after a record that closed the chain), part of the record is something it cannot evaluate, such as a removed field a content-stripped pack still carries (§6.6), or no key checked its signature | `CANNOT EVALUATE chain end: …`, and nothing else is said of the chain's end. The exit code is 1 for a failed check, and 2 for the others |
+| The pack ends where the entry says, and `final_event_hash` is not the hash of the last record | Fail (exit 1): `FAIL chain end: …` |
+| The pack ends where the entry says, and `final_event_hash` is that hash or is missing | Pass: `CHAIN END: the closing entry in this pack states <n> record(s) for chain <chain>, and the pack ends at seq=<n - 1>, …`. With no records in both, the line says `and the pack holds no audit records`, and no hash is compared |
+
+Verifier 0.32.0 ignores the file.
+
 ## 7. Signed packs (window B)
 
 ### 7.1 Descriptor and bundle
@@ -2363,10 +2525,10 @@ as unsupported, never as a pass.
 | Exit | Meaning |
 |---|---|
 | 0 | Records verified, and for a signed pack the signature. An unsigned pack reaches 0 only when the reader passes `--allow-unsigned`. |
-| 1 | A record or the signature failed. The reason is one of: signature required by manifest but missing; manifest bytes changed since signing; untrusted certificate chain; signer identity mismatch; OIDC issuer mismatch; invalid transparency-log proof; transparency-log entry does not match this signature; signed outside certificate validity; malformed signature material. |
-| 2 | Cannot evaluate: unsupported hash version, manifest version, storage layout, evidence class, content claim, signature method or bundle format; unusable trust anchors; a per-tenant signer checked without `--certificate-identity`; a content-stripped pack read with `--bucket` or `--s3-bucket` or still carrying a removed field; a retirements ledger on a manifest other than 1.6, a retention rule it does not read, or a retirement receipt whose signature no key checks (§6.11); a pack source it does not read, or a pack read online from a store other than the one it names (§6.12). |
+| 1 | A record or the signature failed. The reason is one of: signature required by manifest but missing; manifest bytes changed since signing; untrusted certificate chain; signer identity mismatch; OIDC issuer mismatch; invalid transparency-log proof; transparency-log entry does not match this signature; signed outside certificate validity; malformed signature material. Also a record outside the range the manifest states (§6.7), a sequence the manifest lists more than once (§2), and a closing entry that is of another chain, or that counts up to the pack's last record and names another hash for it when that record verified (§6.14). |
+| 2 | Cannot evaluate: unsupported hash version, manifest version, storage layout, evidence class, content claim, signature method or bundle format; unusable trust anchors; a per-tenant signer checked without `--certificate-identity`; a content-stripped pack read with `--bucket` or `--s3-bucket` or still carrying a removed field; a retirements ledger on a manifest other than 1.6 and the 2.0 of one chain, a retention rule it does not read, or a retirement receipt whose signature no key checks (§6.11); a pack source it does not read, a pack read online from a store other than the one it names (§6.12); or a closing entry it cannot read (§6.14). |
 | 3 | Unsigned pack: records verified, authenticity not established. |
-| 4 | Coverage not established: every record verified, but the pack claims the chain up to its head and a verified anchor names a later head (§6.7), or the pack stops before the sequence given with `--require-through`. `--allow-unsigned` does not turn it into 0. |
+| 4 | Coverage not established: every record verified, but the pack claims the chain up to its head and a verified anchor (§6.7) or a head the gateway signed (§12) names a later head, the pack holds no audit records or stops before the end of the range its manifest states (§6.7), it stops before the sequence given with `--require-through`, it ends before a witnessed head or holds no record a counted one could be compared with (§6.9), or it ends before, or goes on after, the last record its closing entry counts (§6.14). `--allow-unsigned` does not turn it into 0. |
 
 1 outranks 2, which outranks 4, which outranks 3. The codes are the same whether the records
 are read from the bucket or from an exported record set. The export check
@@ -2402,12 +2564,16 @@ since; the chain hashes attest the records.
   writer sealed (truncation, §1) verifies on the records present; the
   shortfall is not an integrity failure. The verifier reports it only when it
   has evidence of it: a pack that claims the whole chain up to its head and a
-  verified anchor of a later head, or a pack that stops before the sequence a
-  reader required (§6.7, exit 4). In a v2 chain the gateway also numbers its
-  answers, and seals a marker for each one it could not record (§13.7). A
-  local-chain pack (§6.5) comes from a store its operator can rewrite, so its
-  records before the first anchor can have been rewritten without any check
-  failing.
+  verified anchor or signed head of a later record (§6.7, §12), a pack that stops
+  before a witnessed head (§6.9), before the end of the range its manifest states
+  or before the sequence a reader required (§6.7), or
+  a pack that ends before the last record
+  the closing entry in it counts (§6.14, exit 4). In a v2 chain the gateway
+  also numbers its answers, and seals a marker for each one it could not record
+  (§13.7). A local-chain pack (§6.5) comes from a store its operator can
+  rewrite, so its records before the first anchor can have been rewritten
+  without any check failing. That includes records taken out and the rest
+  numbered and sealed again (§2).
 - **Unhashed fields.** For LLM records before v1.10, `messages`,
   `response_text`, `findings`, `raw_request`, `raw_response` and routing
   metadata are stored in the record but not in the preimage. From v1.10 the
@@ -2672,7 +2838,12 @@ signs, with Ed25519, under domain-separated messages:
   `hash_version`, `key_fingerprint`, `key_seq`, `signed_at`, and `org_id`
   and `project_id` when the gateway is enrolled) and a `signature`, 128
   lowercase hex characters, over `"meilynx.evidence.chain_head.v1" 0x00`
-  followed by the statement's RFC 8785 bytes;
+  followed by the statement's RFC 8785 bytes. When `--records` names a file, the
+  heads are read from `head-signatures/` in the directory of that file. When the
+  file is a link and its directory has no `head-signatures/`, they are read from the
+  directory of the file it leads to (0.33.0).
+  With `--bucket` or `--s3-bucket` they are not read. A head that is a
+  directory, or a link to nothing, fails (0.33.0);
 - **pack and OCSF export manifests**: a `signature` member with `scheme`
   `meilynx.evidence.v1`, `alg` `Ed25519`, `key_fingerprint`, `key_seq` and
   `value` (64 bytes, standard base64), over
@@ -2735,7 +2906,17 @@ records never fail it.
 `event_hash` and `schema_version` of the pack's record at `head_sequence`
 and the key in force there; otherwise the pack fails. A verified signed head
 after the last record of a `chain_to_head` pack is coverage not established
-(exit 4, §6.7), as an anchor is.
+(exit 4, §6.7). After the last record of a window it is a
+`NOTICE` and is not judged, and so is a verified head of another chain than the
+pack's that names the pack's gateway and scope.
+
+At a hash-only stub (§6.6) the `event_hash` it states is compared (0.33.0). A head that
+names another one fails the pack, and so does one signed by a key that the records held in full show was
+replaced before that sequence, unless one of them shows that the key started again after that replacement, or that the gateway rotated back to it. A change of key that is itself in a stub
+is not seen. Any other head there that passes the checks above is a `NOTICE` and is not counted. The chain of a pack that holds stubs is the one the
+manifest names, by its `chain` or its `prefix`, with any named by the full records it holds at the sequence the manifest lists. When it has no `chain`, and its
+prefix names none of `proxy`, `shadow` and `coverage`, each head beside the
+records is judged as the pack's own.
 
 A v2 chain's heads are signed in format v3, and its keys are attested by
 version-2 attestations, per cell (§13.1).
@@ -3007,10 +3188,14 @@ evidence-keys/run-coverage.json                          optional coverage proof
 
 Pass the manifest alone: `verify-pack.py --manifest <package>/manifest.json`,
 with `--attestation-key` (the cell's attestation key). `--records`,
-`--bucket`, `--s3-bucket` and `--evidence-keys` are refused, and a system
-package writes no receipt (`--receipt` is cannot evaluate; verify a chain
-pack on its own for one). Each chain pack under `scopes/` is verified as in
-§13.2; one that carries no `evidence-keys/` is read with the package's. A
+`--bucket`, `--s3-bucket` and `--evidence-keys` with a value are refused, and so are
+`--receipt`, `--require-through` and `--witness`: each is cannot evaluate
+(before 0.33.0 the last two were not applied). The verdict on a system package
+does not depend on `--conditions-sha256`, `--ocsf-export`, `--ocsf-public-key`,
+`--retention-policy` and `--export-records`, though an unusable value can still
+be refused (exit 2). Verify a chain
+pack under `scopes/` on its own with them. Each chain pack under `scopes/` is verified
+as in §13.2; one that carries no `evidence-keys/` is read with the package's. A
 chain pack under `scopes/` holds full records. The verifier names a
 content-stripped one in a `CANNOT EVALUATE` line and does not read it, so its
 chain counts as absent from the package.
@@ -3199,7 +3384,9 @@ With the attestation key pinned, a system package is complete when:
 | A chain pack is unsigned | Exit 3, or 0 with `--allow-unsigned` |
 
 A pass prints `OK: the system package is complete as presented and signed,
-<from> to <to>: N chain pack(s) verified.` (0.29.0; before, `OK: the system
+<from> to <to>: N chain pack(s) verified.` When the manifest of a chain pack carries no signature
+and `--allow-unsigned` is given, the line leaves out `and signed` and ends with
+`Authenticity not established (…)` (0.33.0). (0.29.0; before, `OK: the system
 package is complete for <from> to <to>: N chain pack(s) verified.`)
 
 ### 13.6 Exit 5
